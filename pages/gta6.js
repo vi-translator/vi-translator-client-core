@@ -1,4 +1,4 @@
-// pages-version: 39
+// pages-version: 40
 // requires-app: 1.0.0
 // Grand Theft Auto VI: the game's own pages the app translates (see src/pagescript.rs for the API).
 // The pages' switch names and descriptions in the app's other interface languages (English and Arabic are with each).
@@ -6794,8 +6794,9 @@ function boxAt(f, R, runsOf, rowsAll, x0) {
   const clear = ends.filter((e) => Math.abs(e - xe) <= 3).length >= f.h * 0.02 && xe - x0 >= f.w * 0.25 && xe - x0 <= f.w * 0.31;
   const x1 = clear ? xe : x0 + Math.round(f.w * 0.2786);
   // its rows: starting on its left edge and reaching its right one (or on past it, into the fog), or its solid
-  // left part at least (fog on both sides, its see-through right part the fog's colour)
-  const inBox = (r) => Math.abs(r.s - x0) <= 3 && (r.e >= x1 - 3 || r.e - r.s >= (x1 - x0) * 0.6);
+  // left part at least (fog on both sides, its see-through right part the fog's colour; over a black map that
+  // part is as dark as the map, the rows' runs end about halfway)
+  const inBox = (r) => Math.abs(r.s - x0) <= 3 && (r.e >= x1 - 3 || r.e - r.s >= (x1 - x0) * 0.5);
   const both = (r) => Math.abs(r.s - x0) <= 3 && Math.abs(r.e - x1) <= 3;
   const all = [];
   for (let i = 0; i < runsOf[0].length; i++) {
@@ -6816,16 +6817,26 @@ function boxAt(f, R, runsOf, rowsAll, x0) {
   const solid = f.median({ x: x0 + 3, y: g.y0, w: Math.max(3, Math.round(f.w * 0.004)), h: g.y1 - g.y0 }, { step_x: 1, step_y: 2 });
   // (a dark grey a little bluer than grey: (21, 20, 34) over Remote Play and HDMI to the PC, (39, 39, 51) through a
   // capture card opened as a phone's camera; the fog is a deeper blue, its blue well above its red)
-  if (!solid || solid.r < 7 || solid.r > 60 || Math.abs(solid.r - solid.g) > 10 || solid.b - solid.r < 6 || solid.b - solid.r > 24 || solid.b > 75) return null;
-  // (its width taken, not seen: its left edge must be a real one, the map brighter just left of it than the box
-  // just right of it, down most of its height)
+  if (!boxShade(solid)) return null;
+  // (its width taken, not seen: its left edge must be a real one, the map just left of it far from the box's shade
+  // just right of it, down most of its height: brighter, or darker where the map is black)
   if (!clear) {
     const h = g.y1 - g.y0, k = Math.max(2, Math.round(f.w * 0.003));
     const outside = f.mean({ x: x0 - 2 * k - 2, y: g.y0, w: k, h }, { step: 2 }), inside = f.mean({ x: x0 + 3, y: g.y0, w: k, h }, { step: 2 });
-    if (!(outside > inside + 25)) return null;
+    if (!(Math.abs(outside - inside) > 25)) return null;
   }
-  const line = boxLine(f, x0, x1, g.y0);
-  return { x0, y0: line ? Math.min(g.y0, line.y) : g.y0, x1, y1: g.y1 + 1, line };
+  // its top: the rows through the name (its picture, the letters, a map behind its right part as colourful as
+  // water) make no runs, so up its left margin while that's the box's shade, then the coloured line over it
+  let y0 = g.y0;
+  const step = Math.max(2, Math.round(f.h * 0.004)), mw = Math.max(3, Math.round(f.w * 0.004));
+  while (y0 - step >= R.y && g.y0 - (y0 - step) <= f.h * 0.09 && boxShade(f.median({ x: x0 + 3, y: y0 - step, w: mw, h: step }, { step_x: 1, step_y: 1 }))) y0 -= step;
+  const line = boxLine(f, x0, x1, y0);
+  return { x0, y0: line ? Math.min(y0, line.y) : y0, x1, y1: g.y1 + 1, line };
+}
+
+/** The box's own shade on its solid left part (a dark grey a little bluer than grey), whatever is behind it. */
+function boxShade(c) {
+  return !!c && c.r >= 7 && c.r <= 60 && Math.abs(c.r - c.g) <= 10 && c.b - c.r >= 6 && c.b - c.r <= 24 && c.b <= 75;
 }
 
 /** The coloured line along a box's top (a mission's pink, a gang's gold): a few rows of one colour across it, at
