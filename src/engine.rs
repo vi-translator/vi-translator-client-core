@@ -206,23 +206,90 @@ fn slots_for(keeper: &mut LineSlots, ev: &TranslationEvent, now: Instant) -> (Ve
     }
 }
 
-// ------------------------------------------------------------------------------------- size lock
+/// ------------------------------------------------------------------------------------- size lock
 //
 // The game draws each kind of text (subtitles, instructions, the Mission Failed reason) in one fixed
 // font size, but the measured height of a line changes with its letters ("we are" vs "Back off!").
-// So the size is measured on the first few lines, then locked to their median — every Arabic line of
-// that kind has the same size. Locked sizes are kept in text-sizes.json for the next sessions, with
-// the picture's resolution: a picture of another resolution (another capture card or source, the
-// card set to another mode) has its text at other sizes, so they're measured again. So are they
-// when the player picks another subtitle size in the game (Small, Medium, Large): several lines in
-// a row that are all clearly bigger, or all clearly smaller, than the locked size.
+// So the size is measured on the first few lines (robustly: see `text_height`), then locked for the
+// session: every Arabic line of that kind has the same size. Locked sizes are kept in text-sizes.json
+// for the next sessions, with the picture's resolution: a picture of another resolution (another
+// capture card or source, the card set to another mode) has its text at other sizes, so they're
+// measured again. A size kept from before is used only while this session's lines agree with it (it
+// may come from another source at the same resolution). The player picking another subtitle size in
+// the game (Small, Medium, Large) shows GTA VI's settings sample line, which sets it at once (`set`);
+// otherwise only most of the last lines clearly bigger, or clearly smaller, lock another size (five
+// short, all-caps or misread lines in a row moved it, and back: the Arabic grew and shrank).
 
 const SIZE_SAMPLES: usize = 5;
-/// Lines in a row, all this much off the locked size on the same side, that lock a new size.
-/// (A single line can be ~30% off by its letters alone: "we are" has no tall ones. Five in a row
-/// aren't; GTA's subtitle sizes are ~20% apart.)
-const SIZE_DRIFT_LINES: usize = 5;
+/// The settings sample line read again this much off its size: sent again at the new size.
 const SIZE_DRIFT: f64 = 0.15;
+/// After the lock: the last SIZE_WINDOW lines' median this much off the locked size, and SIZE_DRIFT_LINES
+/// of them off on that side, lock a new size (GTA's subtitle sizes are ~20% apart).
+const SIZE_RELOCK: f64 = 0.20;
+const SIZE_DRIFT_LINES: usize = 8;
+const SIZE_WINDOW: usize = 15;
+/// The size the first lines had (one kept from before, or the first line's), within this of the median
+/// of the session's first lines: kept when it locks (nothing changes on screen).
+const SIZE_KEEP: f64 = 0.12;
+/// Pictures this many pixels apart (a phone's capture cropped a line or two) are the same resolution.
+const RES_SLACK: u32 = 4;
+
+/// A kind of text's size this session.
+#[derive(Default)]
+struct SizeNow {
+    /// lines measured before the lock
+    samples: Vec<f64>,
+    /// the size given so far (every line before the lock has it too)
+    given: Option<f64>,
+    /// locked for the session
+    locked: bool,
+    /// the last SIZE_WINDOW lines measured since the lock
+    recent: std::collections::VecDeque<f64>,
+}
+
+fn median(v: &[f64]) -> f64 {
+    let mut s = v.to_vec();
+    s.sort_by(|a, b| a.total_cmp(b));
+    s[s.len() / 2]
+}
+
+/// A text's letter height as a fraction of the frame, measured so its own letters don't change it: the
+/// median height of its words of three letters or more (the median, as the words of any reading were
+/// measured before: the sizes the pages draw at are matched to it), from the lines that have
+/// `min_words` such words or more (a short reply, "OK.", "we are", measured a size smaller). None
+/// when no line has.
+fn text_height(words: &[Word], fh: u32, min_words: usize) -> Option<f64> {
+    if fh == 0 {
+        return None;
+    }
+    let long = |w: &&Word| w.text.chars().filter(|c| c.is_alphabetic()).count() >= 3;
+    let mut lines: Vec<u32> = words.iter().map(|w| w.line).collect();
+    lines.sort_unstable();
+    lines.dedup();
+    let mut hs: Vec<u32> = Vec::new();
+    for l in lines {
+        let ws: Vec<&Word> = words.iter().filter(|w| w.line == l).filter(long).collect();
+        if ws.len() >= min_words.max(1) {
+            hs.extend(ws.iter().map(|w| w.rect.3));
+        }
+    }
+    if hs.is_empty() {
+        return None;
+    }
+    hs.sort_unstable();
+    Some(hs[hs.len() / 2] as f64 / fh as f64)
+}
+
+/// The words' median height as a fraction of the frame (0 when none): a reading's size when nothing
+/// better is known.
+fn median_height(words: &[Word], fh: u32) -> f64 {
+    let mut hs: Vec<u32> = words.iter().map(|w| w.rect.3).collect();
+    hs.sort_unstable();
+    match hs.get(hs.len() / 2) {
+        Some(&h) if fh > 0 => h as f64 / fh as f64,
+        _ => 0.0,
+    }
+}
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct SizeLock {
@@ -231,10 +298,7 @@ pub struct SizeLock {
     #[serde(default)]
     res: Option<(u32, u32)>,
     #[serde(skip)]
-    samples: HashMap<String, Vec<f64>>,
-    /// Lines since the last one at the locked size, all off it on the same side
-    #[serde(skip)]
-    drift: HashMap<String, Vec<f64>>,
+    now: HashMap<String, SizeNow>,
     /// where they are kept (None: nowhere)
     #[serde(skip)]
     path: Option<PathBuf>,
@@ -254,67 +318,112 @@ impl SizeLock {
         v > 0.0 && v <= 0.5
     }
 
-    /// The size to use for this kind of text, given this line's measured height (fractions of the frame).
+    /// The size to use for this kind of text, given this line's measured height (fractions of the frame):
+    /// a page's text, measured by its script.
     fn size(&mut self, kind: &str, measured: f64) -> f64 {
-        if !Self::plausible(measured) {
-            return self.locked.get(kind).copied().unwrap_or(0.0);
-        }
-        if let Some(&v) = self.locked.get(kind) {
-            let off = measured / v - 1.0;
-            let d = self.drift.entry(kind.into()).or_default();
-            if off.abs() < SIZE_DRIFT || d.last().is_some_and(|&p| (p / v - 1.0).signum() != off.signum()) {
-                d.clear();
+        self.size_read(kind, Some(measured), measured)
+    }
+
+    /// The size to use for this kind of text, given this reading's height measured robustly (`text_height`;
+    /// None: not measured well — a short line, two speakers' lines, a reading not sure) and its words' median
+    /// height (`raw`: only while nothing better is known). Never 0 once a size is known.
+    fn size_read(&mut self, kind: &str, measured: Option<f64>, raw: f64) -> f64 {
+        let stored = self.locked.get(kind).copied();
+        let s = self.now.entry(kind.into()).or_default();
+        let m = measured.filter(|v| Self::plausible(*v));
+        if s.locked {
+            let v = s.given.unwrap_or_default();
+            let Some(m) = m else { return v };
+            s.recent.push_back(m);
+            if s.recent.len() > SIZE_WINDOW {
+                s.recent.pop_front();
             }
-            if off.abs() >= SIZE_DRIFT {
-                d.push(measured);
-            }
-            if d.len() < SIZE_DRIFT_LINES {
+            // the game's subtitle size changed: most of the last lines clearly off, on one side
+            let recent: Vec<f64> = s.recent.iter().copied().collect();
+            let off = median(&recent) / v - 1.0;
+            let far = |x: f64, sign: f64| (x / v - 1.0).abs() >= SIZE_RELOCK && (x / v - 1.0).signum() == sign;
+            let side: Vec<f64> = recent.iter().copied().filter(|&x| far(x, off.signum())).collect();
+            // (and hardly any off on the other side: misreadings both ways aren't a new size)
+            let other = recent.iter().filter(|&&x| far(x, -off.signum())).count();
+            if off.abs() < SIZE_RELOCK || side.len() < SIZE_DRIFT_LINES || other * 4 > side.len() {
                 return v;
             }
-            // the game's subtitle size changed: lock the new one
-            let mut sorted = std::mem::take(d);
-            sorted.sort_by(|a, b| a.total_cmp(b));
-            let median = sorted[sorted.len() / 2];
-            self.locked.insert(kind.into(), median);
+            let new = median(&side);
+            s.given = Some(new);
+            s.recent.clear();
+            self.locked.insert(kind.into(), new);
             self.store();
-            return median;
+            return new;
         }
-        let v = self.samples.entry(kind.into()).or_default();
-        v.push(measured);
-        let mut sorted = v.clone();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        let median = sorted[sorted.len() / 2];
-        if sorted.len() >= SIZE_SAMPLES {
-            self.locked.insert(kind.into(), median);
-            self.store();
+        if let Some(m) = m {
+            s.samples.push(m);
+            if s.given.is_none() {
+                // (a size kept from before: only when this line agrees with it — it may be another source's)
+                s.given = Some(match stored {
+                    Some(v) if (m / v - 1.0).abs() < SIZE_RELOCK => v,
+                    _ => m,
+                });
+            }
+            if s.samples.len() >= SIZE_SAMPLES {
+                let med = median(&s.samples);
+                let g = s.given.unwrap_or(med);
+                // (the size the first lines had, when the median agrees with it: nothing changes on screen)
+                let v = if (med / g - 1.0).abs() < SIZE_KEEP { g } else { med };
+                s.given = Some(v);
+                s.locked = true;
+                s.samples.clear();
+                self.locked.insert(kind.into(), v);
+                self.store();
+                return v;
+            }
+            return s.given.unwrap_or(m);
         }
-        median
+        // (not measured well: the size given so far, the one kept from before, else this reading's own — once)
+        if s.given.is_none() && stored.is_none() && Self::plausible(raw) {
+            s.given = Some(raw);
+        }
+        s.given.or(stored).unwrap_or(0.0)
+    }
+
+    /// The size this kind of text has now, the reading `measured` (as for `size_read`) not counted: the one given
+    /// so far this session, else as its first line would have it (a black box drawn before its line is sent: the
+    /// size its translation gets).
+    fn current(&self, kind: &str, measured: Option<f64>) -> Option<f64> {
+        if let Some(v) = self.now.get(kind).and_then(|s| s.given) {
+            return Some(v);
+        }
+        let stored = self.locked.get(kind).copied();
+        match (stored, measured.filter(|v| Self::plausible(*v))) {
+            (Some(v), Some(m)) if (m / v - 1.0).abs() >= SIZE_RELOCK => Some(m),
+            (Some(v), _) => Some(v),
+            (None, m) => m,
+        }
     }
 
     /// This kind of text is `measured` tall now, locked at once: GTA VI's settings show "This is a subtitle." at
-    /// the size just picked (five lines in a row, the usual way, took minutes of a slow conversation).
+    /// the size just picked (many lines, the usual way, took minutes of a slow conversation).
     fn set(&mut self, kind: &str, measured: f64) -> f64 {
         if !Self::plausible(measured) {
-            return self.size(kind, measured);
+            return self.size_read(kind, None, 0.0);
         }
-        self.drift.remove(kind);
+        self.now.insert(kind.into(), SizeNow { given: Some(measured), locked: true, ..SizeNow::default() });
         self.locked.insert(kind.into(), measured);
         self.store();
         measured
     }
 
     /// The picture now being read is `w`×`h`: sizes measured on a picture of another resolution are
-    /// forgotten, and measured again on the next lines. True when they were.
+    /// forgotten, and measured again on the next lines. True when they were. (A picture a few pixels
+    /// smaller or bigger — a phone's capture cropped — is the same.)
     fn at_resolution(&mut self, w: u32, h: u32) -> bool {
-        if w == 0 || h == 0 || self.res == Some((w, h)) {
+        if w == 0 || h == 0 || self.res.is_some_and(|(rw, rh)| rw.abs_diff(w) <= RES_SLACK && rh.abs_diff(h) <= RES_SLACK) {
             return false;
         }
         // (sizes saved before the resolution was kept: taken as measured on this picture)
         let other = self.res.is_some();
         if other {
             self.locked.clear();
-            self.samples.clear();
-            self.drift.clear();
+            self.now.clear();
         }
         self.res = Some((w, h));
         self.store();
@@ -709,6 +818,47 @@ fn set_cover(sink: &dyn Sink, live: &Live, area: &str, cover: Option<serde_json:
     }
 }
 
+/// The box around words (crop pixels: x, y, w, h), None for none.
+fn words_box(words: &[Word]) -> Option<(u32, u32, u32, u32)> {
+    let x0 = words.iter().map(|w| w.rect.0).min()?;
+    let y0 = words.iter().map(|w| w.rect.1).min()?;
+    let x1 = words.iter().map(|w| w.rect.0 + w.rect.2).max()?;
+    let y1 = words.iter().map(|w| w.rect.1 + w.rect.3).max()?;
+    Some((x0, y0, x1 - x0, y1 - y0))
+}
+
+/// Two boxes ([x, y, w, h]) as one around both.
+fn union_box(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
+    [x0, y0, (a[0] + a[2]).max(b[0] + b[2]) - x0, (a[1] + a[3]).max(b[1] + b[3]) - y0]
+}
+
+/// A cover (see `Live::covers`) over `block` too, when the English block reaches out of its text box (by more
+/// than a pixel or two): its text box grown to hold both. None when it holds it already.
+fn cover_grown(cover: &serde_json::Value, block: [f64; 4]) -> Option<serde_json::Value> {
+    let tb: [f64; 4] = serde_json::from_value(cover.get("text_box")?.clone()).ok()?;
+    const SLACK: f64 = 0.002;
+    let out = block[0] < tb[0] - SLACK || block[1] < tb[1] - SLACK || block[0] + block[2] > tb[0] + tb[2] + SLACK || block[1] + block[3] > tb[1] + tb[3] + SLACK;
+    if !out {
+        return None;
+    }
+    let mut v = cover.clone();
+    v["text_box"] = serde_json::json!(union_box(tb, block));
+    Some(v)
+}
+
+/// A line's translation `ev` (seq `seq`) up in `area`: stored for the pages, and the black box over the text
+/// seen there taken down when that text is this line or one before it, in one step — a page reading the
+/// state between the two (the TV page asks every 20 ms) drew neither, the English bare (`overlay_state`
+/// reads them under the same lock). True when the box was taken down.
+fn hand_over(live: &Live, area: &str, seq: u64, ev: serde_json::Value) -> bool {
+    let mut shown = live.shown.lock().unwrap();
+    shown.insert(area.to_string(), ev);
+    let mut covers = live.covers.lock().unwrap();
+    let cover_seq = covers.get(area).map(|c| c["seq"].as_u64().unwrap_or(0));
+    cover_seq.is_some_and(|s| s != 0 && s <= seq) && covers.remove(area).is_some()
+}
+
 fn present_loop(sink: Arc<dyn Sink>, rx: mpsc::Receiver<PMsg>, live: Arc<Live>) {
     let mut p = Presenter { follow: true, ..Presenter::default() };
     let mut events: HashMap<(String, u64), (TranslationEvent, bool)> = HashMap::new();
@@ -752,20 +902,20 @@ fn present_loop(sink: Arc<dyn Sink>, rx: mpsc::Receiver<PMsg>, live: Arc<Live>) 
                         } else {
                             keepers.remove(&area);
                         }
-                        // (the text seen there is this line, or one before it: its translation is up now)
-                        let cover_seq = live.covers.lock().unwrap().get(&area).map(|c| c["seq"].as_u64().unwrap_or(0));
-                        if cover_seq.is_some_and(|s| s != 0 && s <= seq) {
-                            set_cover(&*sink, &live, &area, None);
-                        }
                         let ar: String = ev
                             .segments
                             .iter()
                             .map(|(t, c)| if c.as_deref().is_some_and(|c| c.starts_with("icon:")) { "🎮" } else { t.as_str() })
                             .collect();
                         live.on_screen.lock().unwrap().insert(area.clone(), serde_json::json!({ "en": ev.en, "ar": ar.trim() }));
-                        live.shown.lock().unwrap().insert(area.clone(), serde_json::to_value(&ev).unwrap_or_default());
+                        let took_down = hand_over(&live, &area, seq, serde_json::to_value(&ev).unwrap_or_default());
                         crate::live::push(&live, &area, &ev.en, &ev.en_segments, &ev.segments, ev.at);
+                        // (the translation first, then its black box down: an overlay drawing between the two draws
+                        // the translation over the box, never the English bare)
                         sink.emit("translation", serde_json::to_value(&ev).unwrap_or_default());
+                        if took_down {
+                            sink.emit("cover", serde_json::json!({ "area": area, "cover": null }));
+                        }
                     }
                 }
                 Act::Hide { area } => {
@@ -779,6 +929,113 @@ fn present_loop(sink: Arc<dyn Sink>, rx: mpsc::Receiver<PMsg>, live: Arc<Live>) 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::*;
+
+    struct Record(Mutex<Vec<(String, serde_json::Value)>>);
+    impl crate::Sink for Record {
+        fn emit(&self, event: &str, payload: serde_json::Value) {
+            self.0.lock().unwrap().push((event.to_string(), payload));
+        }
+    }
+
+    fn line(area: &str, text: &str) -> TranslationEvent {
+        TranslationEvent {
+            area: area.into(),
+            en: text.into(),
+            en_segments: vec![(text.into(), None)],
+            segments: vec![(text.into(), None)],
+            stats: String::new(),
+            error: None,
+            line_h: 0.03,
+            text_box: Some([0.3, 0.88, 0.4, 0.03]),
+            game_box: None,
+            cached: true,
+            at: 0,
+            slots: Vec::new(),
+            slot_run: 0,
+        }
+    }
+
+    #[test]
+    fn the_box_grows_with_the_english_never_smaller() {
+        let cover = serde_json::json!({ "seq": 7, "text_box": [0.3, 0.88, 0.4, 0.03], "game_box": null, "line_h": 0.03, "at": 5 });
+        // inside it, or a pixel out: as it is
+        assert_eq!(cover_grown(&cover, [0.32, 0.881, 0.3, 0.028]), None);
+        assert_eq!(cover_grown(&cover, [0.299, 0.88, 0.401, 0.03]), None);
+        // a word more at the right, and a line under it: both, the rest kept
+        let v = cover_grown(&cover, [0.25, 0.88, 0.3, 0.06]).unwrap();
+        let tb: Vec<f64> = serde_json::from_value(v["text_box"].clone()).unwrap();
+        let want = [0.25, 0.88, 0.45, 0.06];
+        assert!(tb.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{tb:?}");
+        assert_eq!((v["seq"].as_u64(), v["at"].as_u64(), v["line_h"].as_f64()), (Some(7), Some(5), Some(0.03)));
+        assert_eq!(union_box([0.1, 0.1, 0.1, 0.1], [0.15, 0.05, 0.1, 0.1]).map(|v| (v * 100.0).round()), [10.0, 5.0, 15.0, 15.0]);
+        assert_eq!(words_box(&[Word { text: "Hey".into(), rect: (10, 20, 30, 12), line: 0 }, Word { text: "you".into(), rect: (50, 18, 30, 12), line: 0 }]), Some((10, 18, 70, 14)));
+        assert_eq!(words_box(&[]), None);
+    }
+
+    #[test]
+    fn the_translation_is_stored_before_its_box_goes() {
+        let live = Live::default();
+        // (a box over text not sent yet stays; one over this line or one before goes)
+        live.covers.lock().unwrap().insert("subtitles".into(), serde_json::json!({ "seq": 0 }));
+        assert!(!hand_over(&live, "subtitles", 3, serde_json::json!({ "en": "a" })));
+        assert!(live.covers.lock().unwrap().contains_key("subtitles"));
+        live.covers.lock().unwrap().insert("subtitles".into(), serde_json::json!({ "seq": 4 }));
+        assert!(!hand_over(&live, "subtitles", 3, serde_json::json!({ "en": "a" })), "a later line's box");
+        assert!(hand_over(&live, "subtitles", 4, serde_json::json!({ "en": "b" })));
+        assert!(live.covers.lock().unwrap().is_empty());
+        assert_eq!(live.shown.lock().unwrap()["subtitles"]["en"], "b");
+    }
+
+    #[test]
+    fn a_page_never_sees_neither_the_box_nor_the_translation() {
+        // the presenter showing lines one after another, each with its black box up first; a page reading the
+        // state all the while (as overlay_state does): the box or the translation, every time
+        let live = Arc::new(Live::default());
+        let sink = Arc::new(Record(Mutex::new(Vec::new())));
+        let (tx, rx) = mpsc::channel();
+        {
+            let (sink, live): (Arc<dyn crate::Sink>, _) = (sink.clone(), live.clone());
+            std::thread::spawn(move || present_loop(sink, rx, live));
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (live, stop) = (live.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut neither = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let (shown, covers) = {
+                        let shown = live.shown.lock().unwrap();
+                        (shown.clone(), live.covers.lock().unwrap().clone())
+                    };
+                    if !shown.contains_key("subtitles") && !covers.contains_key("subtitles") {
+                        neither += 1;
+                    }
+                }
+                neither
+            })
+        };
+        let t0 = Instant::now();
+        for seq in 1..=30u64 {
+            live.covers.lock().unwrap().insert("subtitles".into(), serde_json::json!({ "seq": seq }));
+            tx.send(PMsg::Ready { seq, en_start: t0, ev: line("subtitles", &format!("line {seq}")), now: true, keep: false }).unwrap();
+            let until = Instant::now() + Duration::from_secs(2);
+            while live.covers.lock().unwrap().contains_key("subtitles") && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(reader.join().unwrap(), 0);
+        assert_eq!(live.shown.lock().unwrap()["subtitles"]["en"], "line 30");
+        // and the overlays told in that order: each translation, then its box down
+        let evs = sink.0.lock().unwrap();
+        let order: Vec<&str> = evs.iter().filter(|(_, p)| p["area"] == "subtitles").map(|(e, _)| e.as_str()).collect();
+        assert!(order.len() >= 2 && order.chunks(2).all(|c| c == ["translation", "cover"]), "{order:?}");
     }
 }
 
@@ -2400,18 +2657,31 @@ impl Reader {
                                 parts.len() > 1 && parts.iter().all(|(p, _)| knows(p))
                             })
                         };
-                        if tell && !same_text(&text, &lines_now, &st.current, &st.current_lines) && (!c.cover_look() || at_hand()) {
+                        // (a line the memory doesn't know, while a box is up for the line before: the box stays, over
+                        // the new English too, empty until its translation comes — the English showed bare meanwhile.
+                        // Not where only reviewed lines go: nothing may ever come to fill it)
+                        let box_up = || {
+                            if reviewed_only {
+                                return false;
+                            }
+                            // (one lock at a time: the presenter takes the shown lines', then the covers')
+                            let covered = ctx.live.covers.lock().unwrap().contains_key(&area.id);
+                            covered || ctx.live.shown.lock().unwrap().get(&area.id).is_some_and(|e| e["segments"].as_array().is_some_and(|s| !s.is_empty()))
+                        };
+                        if tell && !same_text(&text, &lines_now, &st.current, &st.current_lines) && (!c.cover_look() || at_hand() || box_up()) {
                             if let Some((cr, b)) = crop.as_ref().zip(ocr::text_with_icons_block(crop.as_ref(), &words)) {
                                 let (cx0, cy0) = ((area.x.clamp(0.0, 1.0) * fw as f64) as u32, (area.y.clamp(0.0, 1.0) * fh as f64) as u32);
                                 let to_frame = |(x, y, w, h): (u32, u32, u32, u32)| {
                                     let (fw, fh) = (fw as f64, fh as f64);
                                     [(cx0 + x) as f64 / fw, (cy0 + y) as f64 / fh, w as f64 / fw, h as f64 / fh]
                                 };
-                                let mut hs: Vec<u32> = words.iter().map(|w| w.rect.3).collect();
-                                hs.sort_unstable();
-                                let mh = hs.get(hs.len() / 2).copied().unwrap_or(20);
-                                let game_box = if fx.cover_min { ocr::box_around(cr, b, mh).map(to_frame) } else { None };
-                                let v = serde_json::json!({ "seq": 0, "text_box": to_frame(b), "game_box": game_box, "line_h": mh as f64 / fh as f64 });
+                                let raw = median_height(&words, fh);
+                                let game_box = if fx.cover_min { ocr::box_around(cr, b, ((raw * fh as f64).round() as u32).max(1)).map(to_frame) } else { None };
+                                // (at the size its translation will have: the locked one, not this reading's own height — the box
+                                // changed size when the translation came)
+                                let line_h = sizes.current(&area.id, text_height(&words, fh, 3).filter(|_| sure)).unwrap_or(raw);
+                                // (`at`: the line's start, as its translation will have it — the same line's box, for the pages)
+                                let v = serde_json::json!({ "seq": 0, "text_box": to_frame(b), "game_box": game_box, "line_h": line_h, "at": unix_ms(now) });
                                 set_cover(&*ctx.sink, &ctx.live, &area.id, Some(v));
                             }
                         }
@@ -2419,6 +2689,26 @@ impl Reader {
                         st.candidate_lines = lines_now.clone();
                         st.candidate_since = Some(now);
                         is_new = true;
+                    }
+                    // (the English grown since its box went up — a word missed in the first readings, a line come under
+                    // it: the box grows with it, never smaller, for as long as the line is up; also once its translation
+                    // is up, the box it was sent with)
+                    if !is_new && c.cover_look() && c.fx(&area.id).cover_early && area.placement != "under_text" {
+                        if let Some(b) = words_box(&words) {
+                            let (cx0, cy0) = ((area.x.clamp(0.0, 1.0) * fw as f64) as u32, (area.y.clamp(0.0, 1.0) * fh as f64) as u32);
+                            let block = [(cx0 + b.0) as f64 / fw as f64, (cy0 + b.1) as f64 / fh as f64, b.2 as f64 / fw as f64, b.3 as f64 / fh as f64];
+                            let up = ctx.live.covers.lock().unwrap().get(&area.id).cloned();
+                            let base = up.or_else(|| {
+                                // (the line's translation up, its cover down: the box it was sent with)
+                                let on = st.current_seq != 0 && !st.current_ended && same_text(&st.candidate, &st.candidate_lines, &st.current, &st.current_lines);
+                                let (tb, gb) = st.line_boxes.filter(|_| on)?;
+                                let line_h = sizes.current(&area.id, None)?;
+                                Some(serde_json::json!({ "seq": st.current_seq, "text_box": tb?, "game_box": gb, "line_h": line_h, "at": unix_ms(st.current_start?) }))
+                            });
+                            if let Some(v) = base.and_then(|v| cover_grown(&v, block)) {
+                                set_cover(&*ctx.sink, &ctx.live, &area.id, Some(v));
+                            }
+                        }
                     }
                     // A line the translation memory already knows needn't wait to settle: show it on
                     // first sight. Other lines wait `stable_ms` so a half-faded frame isn't translated.
@@ -2618,12 +2908,17 @@ impl Reader {
                             let _ = present.send(PMsg::Ended { area: area.id.clone(), seq: st.current_seq, at: if recolor { now } else { en_start } });
                         }
                         st.current_seq = seq_counter;
-                        // typical English word height (median) -> the Arabic is sized to match
-                        let mut hs: Vec<u32> = words.iter().map(|w| w.rect.3).collect();
-                        hs.sort_unstable();
-                        let measured = hs.get(hs.len() / 2).map(|&h| h as f64 / fh as f64).unwrap_or(0.0);
+                        // the English letters' height -> the Arabic is sized to match: measured on full lines only (see
+                        // text_height), not on two speakers' lines or a block of more than two, nor a reading not sure
+                        let raw = median_height(&words, fh);
+                        let one_block = parts.len() < 2 && (!stacks || st.current_lines.len() <= 2);
+                        let measured = if sure && one_block { text_height(&words, fh, 3) } else { None };
                         // same size for every line of this area (the game's settings' sample line: its new size at once)
-                        let line_h = if settings_sample(&en) { sizes.set(&area.id, measured) } else { sizes.size(&area.id, measured) };
+                        let line_h = if settings_sample(&en) {
+                            sizes.set(&area.id, text_height(&words, fh, 1).unwrap_or(raw))
+                        } else {
+                            sizes.size_read(&area.id, measured, raw)
+                        };
                         st.current_start = Some(en_start);
                         // (the text seen there now has its seq: its translation takes its black box down)
                         {
@@ -3772,18 +4067,26 @@ mod size_lock_tests {
         (0..SIZE_SAMPLES).map(|_| l.size(kind, v)).last().unwrap()
     }
 
+    fn word(text: &str, line: u32, h: u32) -> Word {
+        Word { text: text.into(), rect: (0, 0, 10 * text.len() as u32, h), line }
+    }
+
     #[test]
     fn another_resolution_measures_again() {
         let mut l = SizeLock::default();
         assert!(!l.at_resolution(1920, 1080), "the first picture: nothing to forget");
         assert_eq!(measured(&mut l, "subtitles", 0.03), 0.03);
         assert_eq!(l.size("subtitles", 0.05), 0.03, "locked");
-        // same resolution: kept
+        // same resolution: kept; and a picture a pixel or two off (a phone's capture cropped) is the same
         assert!(!l.at_resolution(1920, 1080));
+        assert!(!l.at_resolution(1918, 1080) && !l.at_resolution(1920, 1078) && !l.at_resolution(1922, 1082));
         assert_eq!(l.size("subtitles", 0.05), 0.03);
+        assert_eq!(l.current("subtitles", Some(0.05)), Some(0.03));
         // another one: measured again on the next lines
         assert!(l.at_resolution(1280, 720));
         assert!(l.locked.is_empty());
+        assert_eq!(l.current("subtitles", None), None);
+        assert_eq!(l.current("subtitles", Some(0.04)), Some(0.04));
         assert_eq!(measured(&mut l, "subtitles", 0.04), 0.04);
         // no picture size (no frame yet): nothing changes
         assert!(!l.at_resolution(0, 0));
@@ -3791,30 +4094,50 @@ mod size_lock_tests {
     }
 
     #[test]
+    fn the_first_lines_have_one_size() {
+        // (the first line's size, the median of the first five near it: kept, no change on screen)
+        let mut l = SizeLock::default();
+        let got: Vec<f64> = [0.030, 0.027, 0.032, 0.029, 0.028, 0.031].iter().map(|&v| l.size("subtitles", v)).collect();
+        assert!(got.iter().all(|&v| v == 0.030), "{got:?}");
+        // (a first line clearly off the others: their median from the fifth on, once)
+        let mut l = SizeLock::default();
+        let got: Vec<f64> = [0.040, 0.030, 0.030, 0.031, 0.029, 0.041, 0.030].iter().map(|&v| l.size("subtitles", v)).collect();
+        assert_eq!(got, vec![0.040, 0.040, 0.040, 0.040, 0.030, 0.030, 0.030]);
+    }
+
+    #[test]
+    fn noise_never_moves_a_locked_size() {
+        let mut l = SizeLock::default();
+        assert_eq!(measured(&mut l, "subtitles", 0.030), 0.030);
+        // short or misread lines, five and more in a row off on one side (a relock before), mixed with
+        // the locked size: it stays
+        let noise = [0.023, 0.023, 0.022, 0.023, 0.023, 0.023, 0.022, 0.030, 0.029, 0.031, 0.040, 0.030, 0.030, 0.030, 0.038, 0.030];
+        for v in noise.iter().chain(&[0.030; 15]) {
+            assert_eq!(l.size("subtitles", *v), 0.030, "{v}");
+        }
+        // off on both sides in turn: not a new size
+        for v in [0.022, 0.040, 0.022, 0.040, 0.022, 0.040, 0.022, 0.040, 0.022, 0.040, 0.022, 0.040, 0.022, 0.040, 0.022, 0.040] {
+            assert_eq!(l.size("subtitles", v), 0.030, "{v}");
+        }
+        // not measured well (None): the locked size, never 0
+        assert_eq!(l.size_read("subtitles", None, 0.0), 0.030);
+        assert_eq!(l.size_read("subtitles", None, 0.05), 0.030);
+    }
+
+    #[test]
     fn another_subtitle_size_in_the_game_measures_again() {
         let mut l = SizeLock::default();
         assert_eq!(measured(&mut l, "subtitles", 0.030), 0.030);
-        // a line or two with short letters, or a big one: the locked size stays
-        for v in [0.022, 0.023, 0.030, 0.040, 0.022, 0.031, 0.022, 0.023, 0.024] {
+        // Large picked in the game's settings (the sample line not read): most of the last lines clearly bigger
+        let big = [0.037, 0.037, 0.038, 0.037, 0.037, 0.030, 0.037, 0.038];
+        for v in big {
             assert_eq!(l.size("subtitles", v), 0.030, "{v}");
         }
-        // off on both sides in turn: not a new size
-        for v in [0.022, 0.040, 0.022, 0.040, 0.022, 0.040] {
-            assert_eq!(l.size("subtitles", v), 0.030, "{v}");
-        }
-        assert_eq!(l.size("subtitles", 0.030), 0.030);
-        // Large in the game's settings: five bigger lines in a row lock the new size
-        for v in [0.037, 0.036, 0.038, 0.036] {
-            assert_eq!(l.size("subtitles", v), 0.030);
-        }
-        assert_eq!(l.size("subtitles", 0.037), 0.037);
+        assert_eq!(l.size("subtitles", 0.037), 0.037, "the eighth bigger line");
         assert_eq!(l.size("subtitles", 0.030), 0.037, "locked again");
-        // and back to Small
-        let small: Vec<f64> = [0.025, 0.026, 0.024, 0.025, 0.025].iter().map(|&v| l.size("subtitles", v)).collect();
-        assert_eq!(small.last(), Some(&0.025));
         // other kinds of text keep their own size
         assert_eq!(measured(&mut l, "help", 0.02), 0.02);
-        assert_eq!(l.size("subtitles", 0.024), 0.025);
+        assert_eq!(l.size("subtitles", 0.024), 0.037);
     }
 
     #[test]
@@ -3837,8 +4160,53 @@ mod size_lock_tests {
     fn sizes_saved_before_the_resolution_was_kept_stay() {
         let mut l: SizeLock = serde_json::from_str(r#"{"locked":{"subtitles":0.03}}"#).unwrap();
         assert!(!l.at_resolution(1920, 1080));
-        assert_eq!(l.size("subtitles", 0.05), 0.03);
+        assert_eq!(l.size("subtitles", 0.032), 0.03);
         assert_eq!(l.res, Some((1920, 1080)));
+    }
+
+    #[test]
+    fn a_size_kept_from_another_source_gives_way_at_once() {
+        // (text-sizes.json from another session, 32 px at 1080p; this source's lines are 25 px: the first
+        // line has its own size, not the kept one and then a jump five lines later)
+        let mut l: SizeLock = serde_json::from_str(r#"{"locked":{"subtitles":0.0296},"res":[1920,1080]}"#).unwrap();
+        assert!(!l.at_resolution(1920, 1080));
+        assert_eq!(l.current("subtitles", None), Some(0.0296), "before any line: the kept size");
+        assert_eq!(l.current("subtitles", Some(0.0285)), Some(0.0296), "a line near it: the kept size");
+        assert_eq!(l.current("subtitles", Some(0.0231)), Some(0.0231), "a line clearly off it: its own");
+        let got: Vec<f64> = [0.0231, 0.0233, 0.0231, 0.0240, 0.0231, 0.0231].iter().map(|&v| l.size("subtitles", v)).collect();
+        assert!(got.iter().all(|&v| v == 0.0231), "{got:?}");
+        assert_eq!(l.locked.get("subtitles"), Some(&0.0231));
+        // a line not measured well before any other: the kept size, not 0
+        let mut l: SizeLock = serde_json::from_str(r#"{"locked":{"subtitles":0.0296},"res":[1920,1080]}"#).unwrap();
+        assert_eq!(l.size_read("subtitles", None, 0.02), 0.0296);
+        // nothing kept: the reading's own, once (then the first line measured well, near it, keeps it)
+        let mut l = SizeLock::default();
+        assert_eq!(l.size_read("subtitles", None, 0.025), 0.025);
+        assert_eq!(l.size_read("subtitles", None, 0.020), 0.025);
+        assert_eq!(l.size_read("subtitles", None, 0.0), 0.025);
+    }
+
+    #[test]
+    fn the_size_is_measured_on_full_lines() {
+        let fh = 1000;
+        // the long words of the full lines; the short words and the short line left out
+        let words = vec![
+            word("Hey", 0, 20),
+            word("you", 0, 24),
+            word("there,", 0, 30),
+            word("come", 0, 25),
+            word("on!", 0, 21),
+            word("OK.", 1, 40),
+            word("No", 1, 40),
+        ];
+        assert_eq!(text_height(&words, fh, 3), Some(0.025));
+        // a short reply alone: not measured
+        assert_eq!(text_height(&words[5..], fh, 3), None);
+        assert_eq!(text_height(&[word("we", 0, 15), word("are", 0, 15)], fh, 3), None);
+        // (the settings sample line: its words of three letters or more)
+        assert_eq!(text_height(&[word("This", 0, 30), word("is", 0, 22), word("a", 0, 20), word("subtitle.", 0, 31)], fh, 1), Some(0.031));
+        assert_eq!(median_height(&words, fh), 0.025);
+        assert_eq!(median_height(&[], fh), 0.0);
     }
 }
 
