@@ -707,6 +707,10 @@ impl Memory {
         if area.is_empty() {
             return false;
         }
+        // (told again — a block's parts first found here, then by the translator with the rest: as it was)
+        if self.expects.get(area).is_some_and(|e| e.last.iter().any(|(k, _)| k == key)) {
+            return true;
+        }
         let expected = self.expected(area).iter().any(|(k, _)| k == key);
         let e = self.expects.entry(area.to_string()).or_default();
         if expected {

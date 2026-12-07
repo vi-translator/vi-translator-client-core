@@ -352,6 +352,9 @@ struct Job {
     game_box: Option<[f64; 4]>,
     /// Two speakers' lines (see ocr::speaker_lines): each part with its brightness; empty = one line
     parts: Vec<(String, f64)>,
+    /// What's looked up in the memory for the line (or each part), when not the text read: the line
+    /// expected next that a poor reading was taken for (empty: as read)
+    look: Vec<String>,
 }
 
 #[derive(Default)]
@@ -398,6 +401,8 @@ fn stack_parts(cr: &Crop, words: &[ocr::Word]) -> Vec<(String, f64)> {
     // (a name of its own: "Name:", or one of the game's speakers with its colon misread — "Tourist.")
     let named = |t: &str| {
         ocr::split_name(t).is_some()
+            // (or misread, "|ason:", "lucia:": one of the game's people, or a language tag)
+            || speaker::loose_known(t).is_some()
             || t.split_whitespace().next().is_some_and(|w| {
                 let n = w.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | '•' | '\'' | '?'));
                 n.len() < w.len() && n.chars().next().is_some_and(|c| c.is_uppercase()) && speaker::is_known(n)
@@ -417,6 +422,13 @@ fn stack_parts(cr: &Crop, words: &[ocr::Word]) -> Vec<(String, f64)> {
         }
     }
     if out.len() < 2 { Vec::new() } else { out }
+}
+
+/// A HUD notice the game shows where its subtitles are ("COLLECTION GONE FISHIN'", "MISSION PASSED"),
+/// or junk read in capitals ("!IOOKER"): five letters or more, none of them lower case.
+fn hud_notice(line: &str) -> bool {
+    let letters = line.chars().filter(|c| c.is_alphabetic()).count();
+    letters >= 5 && !line.chars().any(|c| c.is_lowercase())
 }
 
 /// Levenshtein distance between two texts (characters).
@@ -1408,7 +1420,7 @@ impl Reader {
                             None => {
                                 if !menu_asked.contains(&m.en) && !menu_asked.iter().any(|a| ocr::similar(a, &m.en)) && menu_asked.insert(m.en.clone()) {
                                     seq_counter += 1;
-                                    let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: m.en.clone(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new() });
+                                    let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: m.en.clone(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look: Vec::new() });
                                 }
                             }
                         }
@@ -1484,7 +1496,7 @@ impl Reader {
                     let mut ask = |en: &str| {
                         if menu_asked.insert(en.to_string()) {
                             seq_counter += 1;
-                            let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: en.to_string(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new() });
+                            let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: en.to_string(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look: Vec::new() });
                         }
                     };
                     // (the translation memory, with VI Translator's ready translations, before the translator: a
@@ -1549,7 +1561,7 @@ impl Reader {
                             if !layout.reason_en.is_empty() {
                                 seq_counter += 1;
                                 latest.lock().unwrap().insert(SCREEN_REASON.into(), seq_counter);
-                                let _ = jobs.send(Job { area: SCREEN_REASON.into(), seq: seq_counter, en: layout.reason_en.clone(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new() });
+                                let _ = jobs.send(Job { area: SCREEN_REASON.into(), seq: seq_counter, en: layout.reason_en.clone(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look: Vec::new() });
                             }
                         }
                         // (dev builds: which page, read off what — a page taken for one wrongly is found by this)
@@ -1584,7 +1596,7 @@ impl Reader {
                     let mut ask = |en: &str| {
                         if menu_asked.insert(en.to_string()) {
                             seq_counter += 1;
-                            let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: en.to_string(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new() });
+                            let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: en.to_string(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look: Vec::new() });
                         }
                     };
                     alongside_pages(ctx, &c, pages.as_ref(), frame, ocr, own, &cache, &mut ask);
@@ -1827,7 +1839,7 @@ impl Reader {
                                     let ask = if gave_up { cut_en.clone() } else { p.en.clone() };
                                     if !ask.is_empty() && !menu_asked.contains(&ask) && !menu_asked.iter().any(|a| ocr::similar(a, &ask)) && menu_asked.insert(ask.clone()) {
                                         seq_counter += 1;
-                                        let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: ask, phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: now, text_box: None, game_box: None, parts: Vec::new() });
+                                        let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: ask, phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: now, text_box: None, game_box: None, parts: Vec::new(), look: Vec::new() });
                                     }
                                 }
                                 match ar {
@@ -1908,7 +1920,7 @@ impl Reader {
                             .or_else(|| cache.map.get(&plain).cloned());
                             if ar.is_none() && menu_asked.insert(plain.clone()) {
                                 seq_counter += 1;
-                                let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: plain.clone(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: now, text_box: None, game_box: None, parts: Vec::new() });
+                                let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: plain.clone(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: now, text_box: None, game_box: None, parts: Vec::new(), look: Vec::new() });
                             }
                             // (a translation without its slots: the emojis after it, as they come)
                             let ar = ar.map(|a| {
@@ -2016,7 +2028,7 @@ impl Reader {
                         let got = got.or_else(|| cache.map.get(en).cloned());
                         if got.is_none() && menu_asked.insert(en.to_string()) {
                             seq_counter += 1;
-                            let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: en.to_string(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new() });
+                            let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: en.to_string(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look: Vec::new() });
                         }
                         got
                     })?;
@@ -2245,6 +2257,17 @@ impl Reader {
                     text = ocr::clean(&words);
                     let n = words.iter().map(|w| w.line + 1).max().unwrap_or(0);
                     lines_now = (0..n).map(|l| ocr::clean(&words.iter().filter(|w| w.line == l).cloned().collect::<Vec<_>>())).collect();
+                    // (a HUD notice read where the subtitles are — "COLLECTION GONE FISHIN'", "!IOOKER" — in capitals
+                    // and no line of the memory's: not a subtitle; it went to the translator as another speaker's line)
+                    let hud: Vec<u32> = {
+                        let m = ctx.memory.lock().unwrap();
+                        (0..n).filter(|&l| hud_notice(&lines_now[l as usize]) && !m.knows(&lines_now[l as usize])).collect()
+                    };
+                    if !hud.is_empty() {
+                        words.retain(|w| !hud.contains(&w.line));
+                        text = ocr::clean(&words);
+                        lines_now = (0..n).filter(|l| !hud.contains(l)).map(|l| ocr::clean(&words.iter().filter(|w| w.line == l).cloned().collect::<Vec<_>>())).collect();
+                    }
                 }
                 // An area of the game's own box (GTA VI's help): no box around the text, no text here.
                 // (only its words: not a shop's name above the box or a sign under it, read along with them)
@@ -2369,11 +2392,11 @@ impl Reader {
                             let m = ctx.memory.lock().unwrap();
                             if reviewed_only {
                                 let reviewed = |l: &str| m.get(l, &[], &[]).is_some_and(|(_, src)| src == "reviewed");
-                                return reviewed(&text) || (!iconed.is_empty() && reviewed(&iconed)) || speaker::without_name(&text).is_some_and(|r| reviewed(r));
+                                return reviewed(&text) || (!iconed.is_empty() && reviewed(&iconed)) || speaker::without_name(&text).is_some_and(|r| reviewed(r)) || m.reviewed_like(&text).is_some();
                             }
-                            let knows = |l: &str| m.knows(l) || speaker::without_name(l).is_some_and(|rest| m.knows(rest)) || m.knows(&speaker::sentence_of(l));
+                            let knows = |l: &str| known_reading(&m, &area.id, l);
                             knows(&text) || crop.as_ref().is_some_and(|cr| {
-                                let parts = stack_parts(cr, &words);
+                                let (_, parts) = block_parts(&knows, &text, stack_parts(cr, &words));
                                 parts.len() > 1 && parts.iter().all(|(p, _)| knows(p))
                             })
                         };
@@ -2407,14 +2430,16 @@ impl Reader {
                             let line = if icons.is_empty() || stacks { &st.candidate } else { &t };
                             let m = ctx.memory.lock().unwrap();
                             // (a speaker name in front is not part of what's remembered)
-                            let knows = |l: &str| m.knows(l) || speaker::without_name(l).is_some_and(|rest| m.knows(rest)) || m.knows(&speaker::sentence_of(l));
+                            // (or the line expected next, from a poor or partial reading: see Memory::expect_match)
+                            let knows = |l: &str| known_reading(&m, &area.id, l);
                             // (stacked lines: each line known, the block new — a line came or went)
                             // (and as read without the icons: a small word the reader took for a button icon —
                             // "Get in 🎮 vehicle" for "Get in a vehicle" — missed the line the memory has)
+                            // (a glowing instruction: a reviewed one it's a start or a near reading of)
                             knows(line) || knows(&st.candidate) || (stacks && {
-                                let parts = stack_parts(cr, &words);
+                                let (_, parts) = block_parts(&knows, &st.candidate, stack_parts(cr, &words));
                                 parts.len() > 1 && parts.iter().all(|(p, _)| knows(p))
-                            })
+                            }) || (c.reviewed_only(&area.id) && m.reviewed_like(&st.candidate).is_some())
                         });
                     // A reading the app isn't sure of (text still animating in: GTA VI's instructions
                     // fade in with a glow) waits three times as long: by then the real text has
@@ -2468,7 +2493,7 @@ impl Reader {
                         let iconed = crop.as_ref().map(|cr| ocr::text_with_icons(cr, &words).0).unwrap_or_default();
                         let m = ctx.memory.lock().unwrap();
                         let reviewed = |l: &str| m.get(l, &[], &[]).is_some_and(|(_, src)| src == "reviewed");
-                        reviewed(&st.candidate) || (!iconed.is_empty() && reviewed(&iconed)) || speaker::without_name(&st.candidate).is_some_and(|r| reviewed(r))
+                        reviewed(&st.candidate) || (!iconed.is_empty() && reviewed(&iconed)) || speaker::without_name(&st.candidate).is_some_and(|r| reviewed(r)) || m.reviewed_like(&st.candidate).is_some()
                     };
                     // (a line not let through with its black box up — it went up for a reading that was: no empty box stays)
                     if !allowed && is_new && c.cover_look() {
@@ -2540,6 +2565,27 @@ impl Reader {
                             Some(cr) if icons.is_empty() && area.centered_only => stack_parts(cr, &words),
                             _ => Vec::new(),
                         };
+                        // (the whole block before its parts, parts joined, a junk last part left out: see block_parts;
+                        // and what's looked up for a poor reading: the line expected next, a glowing instruction's
+                        // reviewed line)
+                        let (en, parts, look) = {
+                            let m = ctx.memory.lock().unwrap();
+                            let knows = |l: &str| known_reading(&m, &area.id, l);
+                            let (en, parts) = if parts.len() > 1 { block_parts(&knows, &en, parts) } else { (en, parts) };
+                            let look_for = |l: &str| {
+                                if m.knows(l) || speaker::without_name(l).is_some_and(|r| m.knows(r)) || m.knows(&speaker::sentence_of(l)) {
+                                    return String::new();
+                                }
+                                if reviewed_only {
+                                    if let Some(k) = m.reviewed_like(l) {
+                                        return k;
+                                    }
+                                }
+                                expected_line(&m, &area.id, l).unwrap_or_default()
+                            };
+                            let look: Vec<String> = if parts.len() > 1 { parts.iter().map(|(p, _)| look_for(p)).collect() } else { vec![look_for(&en)] };
+                            (en, parts, look)
+                        };
                         // the block in frame fractions (the crop starts at the area's top-left)
                         let (cx0, cy0) = ((area.x.clamp(0.0, 1.0) * fw as f64) as u32, (area.y.clamp(0.0, 1.0) * fh as f64) as u32);
                         let to_frame = |(x, y, w, h): (u32, u32, u32, u32)| {
@@ -2592,7 +2638,7 @@ impl Reader {
                             _ => (text_box, game_box),
                         };
                         st.line_boxes = Some((text_box, game_box));
-                        let _ = jobs.send(Job { area: area.id.clone(), seq: seq_counter, en, phrases, icons, line_h, en_start, text_box, game_box, parts });
+                        send_line(ctx, &c, present, jobs, Job { area: area.id.clone(), seq: seq_counter, en, phrases, icons, line_h, en_start, text_box, game_box, parts, look });
                     }
                 } else if !st.current.is_empty()
                     && st.last_seen.is_some_and(|s| now - s > Duration::from_millis(clear_ms))
@@ -2672,7 +2718,7 @@ fn phone_button_words(ctx: &Context, f: &FrameData, read_btns: &[((u32, u32, u32
             None => {
                 if menu_asked.insert(title.clone()) {
                     *seq_counter += 1;
-                    let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: *seq_counter, en: title, phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: now, text_box: None, game_box: None, parts: Vec::new() });
+                    let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: *seq_counter, en: title, phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: now, text_box: None, game_box: None, parts: Vec::new(), look: Vec::new() });
                 }
             }
         }
@@ -2701,7 +2747,7 @@ fn phone_page(c: &Config, memory: &Arc<Mutex<memory::Memory>>, model_dir: PathBu
         };
         match whole {
             Some((_, ar, _)) => Ok(ar),
-            None => translate_spoken(tr, c, memory, en, &[], &[], &|_| {}).0.map(|segs| segs.iter().map(|s| s.0.as_str()).collect::<String>()),
+            None => translate_spoken(&mut Via { tr: Some(tr), wanted: &always, hits: Vec::new() }, c, memory, en, &[], &[], &|_| {}).0.map(|segs| segs.iter().map(|s| s.0.as_str()).collect::<String>()),
         }
     };
     // (a card is a place's or a contact's name, as the game writes it — but a map pin's own words are words: "Map Pin
@@ -3117,6 +3163,243 @@ fn phone_whole(ctx: &Context, c: &Config, f: &FrameData, ocr: &Ocr) -> bool {
     true
 }
 
+/// How a line is translated, and what was found for it on the way.
+struct Via<'a> {
+    /// the translator, for what the memory doesn't know (None: the memory alone — the reading thread)
+    tr: Option<&'a mut Translator>,
+    /// the line is still wanted (not replaced on screen meanwhile): a machine translation is kept in the
+    /// memory only then
+    wanted: &'a dyn Fn() -> bool,
+    /// the memory's keys of the lines found (told to the memory when shown: `Memory::seen`)
+    hits: Vec<String>,
+}
+
+impl Via<'_> {
+    /// The memory alone (on the reading thread).
+    fn memory() -> Via<'static> {
+        Via { tr: None, wanted: &always, hits: Vec::new() }
+    }
+}
+
+fn always() -> bool {
+    true
+}
+
+/// What the memory-alone translation answers for a line it doesn't have.
+const NOT_REMEMBERED: &str = "not in the translation memory";
+
+/// The memory knows this reading: as read, without a speaker's name or a tag in front (read loosely
+/// too: "|ason:", "San4San:", "Elli Italian:"), or it is the line expected next in the area.
+fn known_reading(m: &memory::Memory, area: &str, l: &str) -> bool {
+    m.knows(l)
+        || speaker::without_name(l).is_some_and(|rest| m.knows(rest))
+        || m.knows(&speaker::sentence_of(l))
+        || speaker::loose_name(l).is_some_and(|(_, rest)| m.knows(rest) || m.knows(&speaker::sentence_of(rest)))
+        || expected_line(m, area, l).is_some()
+}
+
+/// The line expected next in the area (`Memory::expect_match`) a reading is, when the memory doesn't
+/// know it as read: the text to look up in its place — the expected line, the reading's name or tag
+/// still in front.
+fn expected_line(m: &memory::Memory, area: &str, l: &str) -> Option<String> {
+    let with = |whole: &str, sentence: &str, key: String| match whole.rfind(sentence).filter(|_| !sentence.is_empty()) {
+        Some(at) => format!("{}{key}", &whole[..at]),
+        None => key,
+    };
+    let sentence = speaker::sentence_of(l);
+    if let Some(k) = m.expect_match(area, &sentence) {
+        return Some(with(l, &sentence, k));
+    }
+    let (_, rest) = speaker::loose_name(l)?;
+    let sentence = speaker::sentence_of(rest);
+    m.expect_match(area, &sentence).map(|k| with(l, &sentence, k))
+}
+
+/// A block's parts as they're translated: the whole block when the memory knows it as one line (a
+/// two-sentence line split at its line end, looked up in halves); two parts next to each other
+/// joined when the memory knows them together, not each (two lines joined, the upper's full stop
+/// not read); a last part of two words or fewer that matches nothing (a misread last word read as
+/// another speaker's line, "Nient", "Alen I"; a HUD word, "LOOT") left out. The block's English and its
+/// parts (none: one line).
+fn block_parts(knows: &dyn Fn(&str) -> bool, en: &str, parts: Vec<(String, f64)>) -> (String, Vec<(String, f64)>) {
+    if parts.len() < 2 {
+        return (en.to_string(), parts);
+    }
+    if knows(en) {
+        return (en.to_string(), Vec::new());
+    }
+    let mut out: Vec<(String, f64, bool)> = Vec::new();
+    for (p, b) in parts {
+        let k = knows(&p);
+        if let Some(last) = out.last_mut() {
+            let joined = format!("{} {p}", last.0);
+            if (!last.2 || !k) && knows(&joined) {
+                *last = (joined, last.1, true);
+                continue;
+            }
+        }
+        out.push((p, b, k));
+    }
+    let changed = |out: &[(String, f64, bool)]| out.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(" ");
+    let mut dropped = false;
+    if out.len() > 1 && out.last().is_some_and(|(p, _, k)| !k && p.split_whitespace().count() <= 2) {
+        out.pop();
+        dropped = true;
+    }
+    let en = if dropped { changed(&out) } else { en.to_string() };
+    if out.len() < 2 {
+        return (out.pop().map_or(en, |p| p.0), Vec::new());
+    }
+    (en, out.into_iter().map(|(p, b, _)| (p, b)).collect())
+}
+
+/// The English of a job as the live translations show it (a block: its parts in lines).
+fn job_en_segments(job: &Job) -> Segments {
+    if job.parts.len() > 1 {
+        let mut s: Segments = Vec::new();
+        for (i, p) in job.parts.iter().enumerate() {
+            if i > 0 {
+                s.push(("\n".into(), None));
+            }
+            s.push((p.0.clone(), None));
+        }
+        with_phrase_colors(s, &job.phrases)
+    } else {
+        with_phrase_colors(english_segments(&job.en, &job.icons), &job.phrases)
+    }
+}
+
+/// What's looked up for a job's line (or its i-th part): the expected line found for it, else as read.
+fn job_text(job: &Job, i: usize) -> &str {
+    match job.look.get(i).filter(|l| !l.is_empty()) {
+        Some(l) => l,
+        None if job.parts.len() > 1 => &job.parts[i].0,
+        None => &job.en,
+    }
+}
+
+/// A job translated: the whole line, or a block part by part (each part in its line, the other
+/// speaker's in grey like the game's). Each part's translation (None: the memory alone, and it
+/// hasn't got it), and whether they all came from the memory.
+fn translate_job(via: &mut Via, c: &Config, memory: &Arc<Mutex<memory::Memory>>, job: &Job, status: &dyn Fn(String)) -> (Vec<Option<anyhow::Result<Segments>>>, bool) {
+    // Two speakers' lines (white and grey) are translated one by one: as one sentence the translator
+    // merges or drops one ("… so... What?" lost the "What?").
+    let n = job.parts.len().max(1);
+    let mut out = Vec::with_capacity(n);
+    let mut hits = true;
+    for i in 0..n {
+        let icons: &[String] = if job.parts.len() > 1 { &[] } else { &job.icons };
+        let (r, h) = translate_spoken(via, c, memory, job_text(job, i), icons, &job.phrases, status);
+        hits &= h;
+        let missing = via.tr.is_none() && r.as_ref().is_err_and(|e| e.to_string() == NOT_REMEMBERED);
+        out.push(if missing { None } else { Some(r) });
+    }
+    (out, hits)
+}
+
+/// The parts' translations as one (a block: "\n" between its parts, the other speaker's grey; a
+/// part not translated yet: an empty line in its place).
+fn joined_parts(job: &Job, parts: Vec<Option<anyhow::Result<Segments>>>) -> anyhow::Result<Segments> {
+    if job.parts.len() <= 1 {
+        return parts.into_iter().next().flatten().unwrap_or_else(|| Err(anyhow::anyhow!(NOT_REMEMBERED)));
+    }
+    let mut all: Segments = Vec::new();
+    let mut err = None;
+    for (i, (r, (_, rel))) in parts.into_iter().zip(&job.parts).enumerate() {
+        if i > 0 {
+            all.push(("\n".into(), None));
+        }
+        match r {
+            Some(Ok(segs)) => {
+                // the game's grey, on the plain parts (a highlighted word keeps its colour); the pages
+                // draw "dim" grey whatever the colour setting
+                let grey = (*rel < 0.95).then(|| "dim".to_string());
+                all.extend(segs.into_iter().map(|(t, col)| (t, col.or_else(|| grey.clone()))));
+            }
+            Some(Err(e)) => err = Some(e),
+            None => {}
+        }
+    }
+    match err {
+        Some(e) => Err(e),
+        None => Ok(all),
+    }
+}
+
+/// A job's translation as the event the presenter shows.
+fn line_event(job: &Job, en_segments: Segments, result: anyhow::Result<Segments>, hit: bool, stats: String) -> TranslationEvent {
+    let ok = result.is_ok();
+    let (segments, error) = match result {
+        Ok(s) => (s, None),
+        Err(e) => (Vec::new(), Some(format!("{e:#}"))),
+    };
+    TranslationEvent {
+        area: job.area.clone(),
+        en: strip_icon_tokens(&job.en),
+        en_segments,
+        segments,
+        stats,
+        error,
+        line_h: job.line_h,
+        text_box: job.text_box,
+        game_box: job.game_box,
+        cached: hit && ok,
+        at: unix_ms(job.en_start),
+        slots: Vec::new(),
+        slot_run: 0,
+    }
+}
+
+/// The lines found told to the memory (the alternative translations' context, what's expected next);
+/// a line none of whose parts it had: not expected.
+fn tell_seen(memory: &Arc<Mutex<memory::Memory>>, c: &Config, area: &str, hits: &[String]) {
+    let mut m = memory.lock().unwrap();
+    if m.lang() != c.target_lang {
+        return;
+    }
+    if hits.is_empty() {
+        m.unexpected(area);
+    }
+    for k in hits {
+        m.seen(area, k);
+    }
+}
+
+/// A line read, translated from the memory here, on the reading thread, and sent straight to the
+/// presenter when the memory has it all: a line known no longer waits behind the translator busy with
+/// another (the offline one takes a second). What the memory hasn't got goes to the translator's
+/// thread; a block's parts the memory has are shown meanwhile, each in its line.
+fn send_line(ctx: &Context, c: &Config, present: &mpsc::Sender<PMsg>, jobs: &mpsc::Sender<Job>, job: Job) {
+    let mut via = Via::memory();
+    let t = Instant::now();
+    let (parts, hit) = translate_job(&mut via, c, &ctx.memory, &job, &|_| {});
+    perf_note(PerfKind::Translate, t.elapsed().as_secs_f64() * 1000.0);
+    let any = parts.iter().any(|p| p.as_ref().is_some_and(|r| r.is_ok()));
+    // (stacked lines: the new block replaces the one up at once; riding above them, each line keeps its place)
+    let now = c.fx(&job.area).stacks(&job.area);
+    let keep = now && c.rides(&job.area);
+    if hit {
+        let ready_ms = job.en_start.elapsed().as_secs_f64() * 1000.0;
+        perf_note(PerfKind::Ready, ready_ms);
+        {
+            let mut m = ctx.memory.lock().unwrap();
+            if m.lang() == c.target_lang {
+                m.record(true, ready_ms);
+            }
+        }
+        tell_seen(&ctx.memory, c, &job.area, &via.hits);
+        let ev = line_event(&job, job_en_segments(&job), joined_parts(&job, parts), true, format!("memory hit · ready {ready_ms:.0} ms after the English"));
+        let _ = present.send(PMsg::Ready { seq: job.seq, en_start: job.en_start, ev, now, keep });
+        return;
+    }
+    // (a block: what the memory has, now; the rest when the translator has it)
+    if job.parts.len() > 1 && any {
+        let ev = line_event(&job, job_en_segments(&job), joined_parts(&job, parts), false, "memory hit (in part) · the rest translating".into());
+        let _ = present.send(PMsg::Ready { seq: job.seq, en_start: job.en_start, ev, now: true, keep });
+    }
+    let _ = jobs.send(job);
+}
+
 fn translate_loop(ctx: Context, latest: Arc<Mutex<HashMap<String, u64>>>, jobs: mpsc::Receiver<Job>, present: mpsc::Sender<PMsg>) {
     let Context { cfg, live: shared, memory, sink, paths } = ctx;
     let mut tr = Translator::new(paths.model_dir());
@@ -3142,7 +3425,8 @@ fn translate_loop(ctx: Context, latest: Arc<Mutex<HashMap<String, u64>>>, jobs: 
         let Some(job) = lines_q.pop_front().or_else(|| menu_q.pop_back()) else { continue };
         // Skip text that was already replaced on screen while we were busy. (Pause-menu lines
         // aren't an area: each is translated once and kept, so never skip those.)
-        if job.area != MENU_TEXT && latest.lock().unwrap().get(&job.area).copied() != Some(job.seq) {
+        let current = |job: &Job| job.area == MENU_TEXT || latest.lock().unwrap().get(&job.area).copied() == Some(job.seq);
+        if !current(&job) {
             continue;
         }
         let c = cfg.lock().unwrap().clone();
@@ -3154,34 +3438,14 @@ fn translate_loop(ctx: Context, latest: Arc<Mutex<HashMap<String, u64>>>, jobs: 
         // (the Mission Failed reason too: same game text, same reuse)
         // (from the memory of the job's language only: just after a language switch the memory may
         // not have followed yet, and its lines would be in the other language)
-        // Two speakers' lines (white and grey) are translated one by one: as one sentence the
-        // translator merges or drops one ("… so... What?" lost the "What?"). Each comes back in its own
-        // line, the other speaker's in grey like the game's.
         let t_translate = Instant::now();
-        let (result, hit) = if job.parts.len() > 1 {
-            let mut all: translate::Segments = Vec::new();
-            let mut hits = true;
-            let mut err = None;
-            for (i, (en, rel)) in job.parts.iter().enumerate() {
-                let (r, h) = translate_spoken(&mut tr, &c, &memory, en, &[], &job.phrases, &status);
-                hits &= h;
-                match r {
-                    Ok(segs) => {
-                        if i > 0 {
-                            all.push(("\n".into(), None));
-                        }
-                        // the game's grey, on the plain parts (a highlighted word keeps its colour); the
-                        // pages draw "dim" grey whatever the colour setting
-                        let grey = (*rel < 0.95).then(|| "dim".to_string());
-                        all.extend(segs.into_iter().map(|(t, col)| (t, col.or_else(|| grey.clone()))));
-                    }
-                    Err(e) => err = Some(e),
-                }
-            }
-            (match err { Some(e) => Err(e), None => Ok(all) }, hits)
-        } else {
-            translate_spoken(&mut tr, &c, &memory, &job.en, &job.icons, &job.phrases, &status)
-        };
+        // (a line replaced on screen while it was translated: its translation isn't kept)
+        let wanted = || current(&job);
+        let mut via = Via { tr: Some(&mut tr), wanted: &wanted, hits: Vec::new() };
+        let (parts, hit) = translate_job(&mut via, &c, &memory, &job, &status);
+        let found = std::mem::take(&mut via.hits);
+        drop(via);
+        let result = joined_parts(&job, parts);
         perf_note(PerfKind::Translate, t_translate.elapsed().as_secs_f64() * 1000.0);
         let hit_from = if hit { "memory" } else { "" };
         // time from the English line appearing to its Arabic being ready
@@ -3194,7 +3458,7 @@ fn translate_loop(ctx: Context, latest: Arc<Mutex<HashMap<String, u64>>>, jobs: 
             if m.lang() == c.target_lang {
                 m.record(hit, ready_ms);
             }
-            Some(if hit { format!("{hit_from} hit · ready {ready_ms:.0} ms after the English") } else { format!("ready {ready_ms:.0} ms after the English · saved to memory") })
+            if hit { format!("{hit_from} hit · ready {ready_ms:.0} ms after the English") } else { format!("ready {ready_ms:.0} ms after the English · saved to memory") }
         };
         // pause-menu text: keep it for the menu page (it appears on the next read)
         if job.area == MENU_TEXT {
@@ -3212,63 +3476,18 @@ fn translate_loop(ctx: Context, latest: Arc<Mutex<HashMap<String, u64>>>, jobs: 
             }
             continue;
         }
-        // the English with its icons, for the live translations; and as text with a small marker
-        let en_segments = if job.parts.len() > 1 {
-            // (two speakers: the English in two lines too)
-            let mut s: Segments = Vec::new();
-            for (i, p) in job.parts.iter().enumerate() {
-                if i > 0 {
-                    s.push(("\n".into(), None));
-                }
-                s.push((p.0.clone(), None));
-            }
-            with_phrase_colors(s, &job.phrases)
-        } else {
-            with_phrase_colors(english_segments(&job.en, &job.icons), &job.phrases)
-        };
-        let job = Job { en: strip_icon_tokens(&job.en), ..job };
-        // The Mission Failed reason is only useful while it is current. (Area lines go to the
-        // presenter even if a newer line exists: it shows them for their time, then the next.)
-        if job.area == SCREEN_REASON && latest.lock().unwrap().get(&job.area).copied() != Some(job.seq) {
+        // A line replaced on screen while the translator was at it: dropped (the next one is on its
+        // way; shown late, it held the next one up).
+        if !current(&job) {
             continue;
         }
+        if job.area != SCREEN_REASON {
+            tell_seen(&memory, &c, &job.area, &found);
+        }
+        let stats = if hit { mem_note } else { format!("{} · {mem_note}", tr.stats(&c)) };
+        let stats = if result.is_err() { tr.stats(&c) } else { stats };
+        let ev = line_event(&job, job_en_segments(&job), result, hit, stats);
         let (seq, en_start) = (job.seq, job.en_start);
-        let ev = match result {
-            Ok(segments) => TranslationEvent {
-                area: job.area,
-                en: job.en,
-                en_segments,
-                segments,
-                stats: match &mem_note {
-                    Some(n) if hit => n.clone(),
-                    Some(n) => format!("{} · {n}", tr.stats(&c)),
-                    None => tr.stats(&c),
-                },
-                error: None,
-                line_h: job.line_h,
-                text_box: job.text_box,
-                game_box: job.game_box,
-                cached: hit,
-                at: unix_ms(en_start),
-                slots: Vec::new(),
-                slot_run: 0,
-            },
-            Err(e) => TranslationEvent {
-                area: job.area,
-                en: job.en,
-                en_segments,
-                segments: Vec::new(),
-                stats: tr.stats(&c),
-                error: Some(format!("{e:#}")),
-                line_h: job.line_h,
-                text_box: job.text_box,
-                game_box: job.game_box,
-                cached: false,
-                at: unix_ms(en_start),
-                slots: Vec::new(),
-                slot_run: 0,
-            },
-        };
         if ev.area == SCREEN_REASON && ev.error.is_none() {
             *shared.screen_reason.lock().unwrap() = serde_json::to_value(&ev.segments).unwrap_or_default();
             crate::live::push(&shared, SCREEN_REASON, &ev.en, &ev.en_segments, &ev.segments, ev.at);
@@ -3276,14 +3495,18 @@ fn translate_loop(ctx: Context, latest: Arc<Mutex<HashMap<String, u64>>>, jobs: 
         if ev.area == SCREEN_REASON || ev.error.is_some() {
             sink.emit("translation", serde_json::to_value(&ev).unwrap_or_default()); // errors go straight to the log
         } else {
-            // (stacked lines: the new block replaces the one up at once)
-            let now = c.fx(&ev.area).stacks(&ev.area);
+            // (stacked lines: the new block replaces the one up at once — also the block shown in part)
+            let now = c.fx(&ev.area).stacks(&ev.area) || job.parts.len() > 1;
             // (riding above the stacked lines, following them: each line keeps its place)
-            let keep = now && c.rides(&ev.area);
+            let keep = c.fx(&ev.area).stacks(&ev.area) && c.rides(&ev.area);
             let _ = present.send(PMsg::Ready { seq, en_start, ev, now, keep });
         }
     }
 }
+
+/// The speaker last named in front of a line, and when: a garbled name nothing else is known for
+/// is taken for them (the same conversation going on).
+static LAST_SPEAKER: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
 /// One English line to the target language: from the translation memory when it knows it, else
 /// the translator (and then into the memory). True when it came from the memory.
@@ -3291,7 +3514,7 @@ fn translate_loop(ctx: Context, latest: Arc<Mutex<HashMap<String, u64>>>, jobs: 
 /// sentence is translated and remembered, and the name comes back in front in the game's colour, in
 /// the target language's letters (see `speaker`).
 fn translate_spoken(
-    tr: &mut Translator,
+    via: &mut Via,
     c: &Config,
     memory: &Arc<Mutex<memory::Memory>>,
     en: &str,
@@ -3308,7 +3531,7 @@ fn translate_spoken(
             .chain(&cues.after)
             .map(|cue| {
                 speaker::cue_in(&c.target_lang, cue).unwrap_or_else(|| {
-                    let (r, _) = translate_line(tr, c, memory, cue, &[], &[], status);
+                    let (r, _) = translate_line(via, c, memory, cue, &[], &[], status);
                     r.ok().map(|segs| segs.iter().map(|s| s.0.as_str()).collect::<String>()).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| cue.clone())
                 })
             })
@@ -3331,7 +3554,7 @@ fn translate_spoken(
             };
             return (Ok(speaker::with_cues(&cues, &shown, named.is_some(), segs)), true);
         }
-        let (result, hit) = translate_spoken(tr, c, memory, &clean, icons, phrases, status);
+        let (result, hit) = translate_spoken(via, c, memory, &clean, icons, phrases, status);
         let named = speaker::split(&clean, phrases).is_some() || speaker::plain_name(&clean).is_some();
         return (result.map(|segs| speaker::with_cues(&cues, &shown, named, segs)), hit);
     }
@@ -3340,26 +3563,30 @@ fn translate_spoken(
         Some((name, _, rest)) => (*rest, speaker::phrases_without(phrases, name)),
         None => (en, phrases.to_vec()),
     };
-    // "In Spanish: …": the sentence alone, the tag in front (as the app knows it, or translated too)
-    let (result, hit) = match speaker::language_tag(line) {
+    // "In Spanish: …": the sentence alone, the tag in front (as the app knows it, or translated too);
+    // a garbled tag too ("Elli Italian: …"); an unknown language in Arabic: the speech alone
+    let (result, hit) = match speaker::any_language_tag(line) {
         Some((language, sentence)) => {
-            let (result, hit) = translate_line(tr, c, memory, sentence, icons, &phrases, status);
+            let (result, hit) = translate_line(via, c, memory, sentence, icons, &phrases, status);
             let tag = speaker::language_in(&c.target_lang, &language).or_else(|| {
-                let (r, _) = translate_line(tr, c, memory, &format!("In {language}:"), &[], &[], status);
+                let (r, _) = translate_line(via, c, memory, &format!("In {language}:"), &[], &[], status);
                 r.ok().map(|segs| segs.iter().map(|s| s.0.as_str()).collect::<String>())
             });
             match tag {
                 Some(tag) => (result.map(|segs| speaker::with_language(&tag, segs)), hit),
+                // (the memory alone, without the tag: the translator's, with it)
+                None if via.tr.is_none() => (Err(anyhow::anyhow!(NOT_REMEMBERED)), false),
                 None => (result, hit),
             }
         }
-        None => translate_line(tr, c, memory, line, icons, &phrases, status),
+        None => translate_line(via, c, memory, line, icons, &phrases, status),
     };
     let Some((name, color, _)) = named else { return (result, hit) };
+    *LAST_SPEAKER.lock().unwrap() = Some((name.clone(), Instant::now()));
     let mut reviewed = reviewed_name(memory, c, &name);
     // a role ("Cop:") is translated; outside Arabic, by the translator when no reviewed line has it
     if reviewed.is_none() && c.target_lang != "ar" && speaker::is_role(&name) {
-        let (r, _) = translate_line(tr, c, memory, &name, &[], &[], status);
+        let (r, _) = translate_line(via, c, memory, &name, &[], &[], status);
         reviewed = r.ok().map(|segs| segs.iter().map(|s| s.0.as_str()).collect());
     }
     let shown = if speaker::is_role(&name) && c.target_lang != "ar" {
@@ -3372,10 +3599,31 @@ fn translate_spoken(
 
 /// A "Name:" the colour check missed, taken when the app knows it: one of the game's people, a name
 /// with a reviewed translation, or a sentence it knows without the name. (name, colour, rest)
+/// A garbled one ("|ason:", "lucia:", "San4San:") too: one of the game's people at 75 % (letters the OCR
+/// mixes up made plain); else, when the memory knows the rest, the last speaker named (in the last
+/// minute), else the name's letters alone.
 fn plain_speaker<'a>(memory: &Arc<Mutex<memory::Memory>>, c: &Config, en: &'a str) -> Option<(String, String, &'a str)> {
-    let (name, rest) = speaker::plain_name(en)?;
-    let known = speaker::is_known(&name) || speaker::is_role(&name) || reviewed_name(memory, c, &name).is_some() || memory.lock().unwrap().knows(rest);
-    known.then(|| (name, speaker::PLAIN_NAME_COLOR.to_string(), rest))
+    if let Some((name, rest)) = speaker::plain_name(en) {
+        let known = speaker::is_known(&name) || speaker::is_role(&name) || reviewed_name(memory, c, &name).is_some() || memory.lock().unwrap().knows(rest);
+        if known {
+            return Some((name, speaker::PLAIN_NAME_COLOR.to_string(), rest));
+        }
+    }
+    let (read, rest) = speaker::loose_name(en)?;
+    if speaker::any_language_tag(en).is_some() {
+        return None;
+    }
+    let name = match speaker::known_name(read) {
+        Some(n) => n,
+        None => {
+            if !memory.lock().unwrap().knows(rest) {
+                return None;
+            }
+            let last = LAST_SPEAKER.lock().unwrap().clone().filter(|(_, at)| at.elapsed() < Duration::from_secs(60)).map(|(n, _)| n);
+            last.or_else(|| speaker::letters_only(read))?
+        }
+    };
+    Some((name, speaker::PLAIN_NAME_COLOR.to_string(), rest))
 }
 
 /// A reviewed translation of a name alone ("Dobbs" -> "دوبس") from the downloaded translations.
@@ -3388,7 +3636,7 @@ fn reviewed_name(memory: &Arc<Mutex<memory::Memory>>, c: &Config, name: &str) ->
 }
 
 fn translate_line(
-    tr: &mut Translator,
+    via: &mut Via,
     c: &Config,
     memory: &Arc<Mutex<memory::Memory>>,
     en: &str,
@@ -3400,31 +3648,43 @@ fn translate_line(
     // not have followed yet, and its lines would be in the other language)
     let mut remembered = {
         let m = memory.lock().unwrap();
-        if m.lang() == c.target_lang { m.get(en, icons, phrases) } else { None }
+        if m.lang() == c.target_lang { m.lookup(en, icons, phrases) } else { None }
     };
     // (not one that mangled a term that must stay, like GTA+ — made before terms were protected)
-    if remembered.as_ref().is_some_and(|(segs, _)| !translate::keeps_terms(en, &segs.iter().map(|s| s.0.as_str()).collect::<String>())) {
+    if remembered.as_ref().is_some_and(|(segs, _, _)| !translate::keeps_terms(en, &segs.iter().map(|s| s.0.as_str()).collect::<String>())) {
         remembered = None;
     }
     // A hand-written phrasebook line beats a machine translation remembered earlier (only an
     // reviewed line ranks above it).
-    if remembered.as_ref().is_some_and(|(_, src)| src != "reviewed" && src != "phrasebook") {
+    if remembered.as_ref().is_some_and(|(_, src, _)| src != "reviewed" && src != "phrasebook") {
         if phrasebook::find(&c.game(), &c.target_lang, en, icons).is_some() {
             remembered = None; // the translator below answers from the phrasebook, and memory is updated
         }
     }
     let hit = remembered.is_some();
     let result = match remembered {
-        // (coloured here when the remembered line has no colours but the game highlights a word)
-        Some((segs, _)) => Ok(translate::polite(&c.target_lang, tr.recolor(c, segs, phrases, status))),
-        None => tr.translate(c, en, phrases, icons, status),
+        Some((segs, src, key)) => {
+            via.hits.push(key);
+            // (coloured here when the remembered line has no colours but the game highlights a word: not a
+            // reviewed line — its colours are its own, and the translator asked for its words made it wait)
+            let segs = match via.tr.as_deref_mut() {
+                Some(tr) if src != "reviewed" => tr.recolor(c, segs, phrases, status),
+                _ => segs,
+            };
+            Ok(translate::polite(&c.target_lang, segs))
+        }
+        None => match via.tr.as_deref_mut() {
+            Some(tr) => tr.translate(c, en, phrases, icons, status),
+            None => return (Err(anyhow::anyhow!(NOT_REMEMBERED)), false),
+        },
     };
     if let (false, Ok(segs)) = (hit, &result) {
         let mut m = memory.lock().unwrap();
         // (translated for the language in use when the job started: if the player switched since,
         // it belongs to neither memory)
         // (not one that lost a term that must stay, like GTA+: it would be turned down when reused)
-        if m.lang() == c.target_lang && translate::keeps_terms(en, &segs.iter().map(|s| s.0.as_str()).collect::<String>()) {
+        // (nor one of a line replaced on screen meanwhile)
+        if m.lang() == c.target_lang && translate::keeps_terms(en, &segs.iter().map(|s| s.0.as_str()).collect::<String>()) && (via.wanted)() {
             let source = if phrasebook::find(&c.game(), &c.target_lang, en, icons).is_some() { "phrasebook" } else { c.engine.as_str() };
             m.put(en, segs, source);
         }
@@ -4184,3 +4444,111 @@ fn drop_frame_letters(mut words: Vec<ocr::Word>) -> Vec<ocr::Word> {
     words
 }
 
+
+#[cfg(test)]
+mod dump_hit_tests {
+    use super::*;
+
+    fn memory_with(lines: &[(&str, &str)], name: &str) -> Arc<Mutex<memory::Memory>> {
+        let tmp = std::env::temp_dir().join(format!("vi-dump-hits-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut m = memory::Memory::load(tmp, "ar");
+        let entries = lines
+            .iter()
+            .enumerate()
+            .map(|(i, (en, ar))| memory::Entry { en: memory::key_of(en), ar: ar.to_string(), source: "reviewed".into(), n: Some(i as u64), ..Default::default() })
+            .collect();
+        m.set_shared("ar", entries);
+        Arc::new(Mutex::new(m))
+    }
+
+    fn text(segs: &Segments) -> String {
+        segs.iter().map(|s| s.0.as_str()).collect()
+    }
+
+    #[test]
+    fn the_whole_block_before_its_parts_and_a_junk_last_part_left_out() {
+        let known = ["Same thing that happened to everyone else in here. I had a shitty day.", "Right, baby? She's fine.", "Get in.", "Now."];
+        let knows = |l: &str| known.iter().any(|k| memory::key_of(k) == memory::key_of(l));
+        let parts = |ps: &[&str]| ps.iter().map(|p| (p.to_string(), 1.0)).collect::<Vec<_>>();
+        // a two-sentence line, split at its line end: as one
+        let en = "Same thing that happened to everyone else in here. I had a shitty day.";
+        assert_eq!(block_parts(&knows, en, parts(&["Same thing that happened to everyone else in here.", "I had a shitty day."])), (en.to_string(), Vec::new()));
+        // a misread last word read as another line: left out
+        let (en, ps) = block_parts(&knows, "Right, baby? She's fine. Nient", parts(&["Right, baby? She's fine.", "Nient"]));
+        assert_eq!((en.as_str(), ps.len()), ("Right, baby? She's fine.", 0));
+        // two lines that are each known: as they are
+        let (_, ps) = block_parts(&knows, "Get in. Now.", parts(&["Get in.", "Now."]));
+        assert_eq!(ps.len(), 2);
+        // a part known only with the one before it: joined
+        let (_, ps) = block_parts(&knows, "x", parts(&["Same thing that happened to everyone else", "in here. I had a shitty day.", "Get in."]));
+        assert_eq!(ps.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["Same thing that happened to everyone else in here. I had a shitty day.", "Get in."]);
+    }
+
+    #[test]
+    fn a_hud_notice_is_not_a_subtitle() {
+        assert!(hud_notice("COLLECTION GONE FISHIN'"));
+        assert!(hud_notice("!IOOKER"));
+        assert!(!hud_notice("NO!"));
+        assert!(!hud_notice("Lucia: Get in the car."));
+    }
+
+    #[test]
+    fn garbled_names_and_tags_find_the_dump_line_from_the_memory_alone() {
+        let memory = memory_with(&[("Get in the car.", "اركب السيارة.")], "names");
+        let c = Config { target_lang: "ar".into(), ..Config::default() };
+        let spoken = |en: &str| {
+            let mut via = Via::memory();
+            let (r, hit) = translate_spoken(&mut via, &c, &memory, en, &[], &[], &|_| {});
+            (r.map(|s| text(&s)), hit, via.hits)
+        };
+        let (r, hit, hits) = spoken("|ason: Get in the car.");
+        assert_eq!((r.unwrap().as_str(), hit), ("جيسون: اركب السيارة.", true));
+        assert_eq!(hits, vec!["get in the car".to_string()]);
+        assert_eq!(spoken("lucia: Get in the car.").0.unwrap(), "لوسيا: اركب السيارة.");
+        assert_eq!(spoken("Lucia : Get in the car.").0.unwrap(), "لوسيا: اركب السيارة.");
+        // a name nobody knows, the rest a dump line: a name in front, the dump's line
+        let (r, hit, _) = spoken("San4San: Get in the car.");
+        assert!(hit && r.unwrap().ends_with(": اركب السيارة."));
+        // tags, garbled or not; an unknown language: the speech alone
+        assert_eq!(spoken("Elli Italian: Get in the car.").0.unwrap(), "بالإيطالية: اركب السيارة.");
+        assert_eq!(spoken("Unknown Language: Get in the car.").0.unwrap(), "اركب السيارة.");
+        // not in the memory: left to the translator
+        let (r, hit, _) = spoken("Something nobody said.");
+        assert!(!hit && r.unwrap_err().to_string() == NOT_REMEMBERED);
+        let m = memory.lock().unwrap();
+        assert!(known_reading(&m, "subtitles", "|ason: Get in the car."));
+        assert!(known_reading(&m, "subtitles", "Jason:Get in the car."));
+    }
+
+    #[test]
+    fn a_known_line_goes_straight_to_the_presenter_and_the_next_one_is_expected() {
+        let memory = memory_with(&[("Anything good in there?", "أي شيء جيد هناك؟"), ("Yeah, like seven things my dumbass lawyer missed out.", "نعم، سبعة أشياء فوّتها محاميّ الغبي."), ("Figures.", "طبيعي.")], "send");
+        let tmp = std::env::temp_dir().join(format!("vi-dump-hits-send-{}", std::process::id()));
+        let c = Config { target_lang: "ar".into(), ..Config::default() };
+        let ctx = Context { cfg: Arc::new(Mutex::new(c.clone())), live: Arc::new(Live::default()), memory: memory.clone(), sink: Arc::new(crate::NoSink), paths: Paths { data: tmp.clone(), db: tmp.clone(), config: tmp.join("config.json") } };
+        let (ptx, prx) = mpsc::channel();
+        let (jtx, jrx) = mpsc::channel();
+        let job = |seq: u64, en: &str, look: Vec<String>| Job { area: "subtitles".into(), seq, en: en.into(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look };
+        send_line(&ctx, &c, &ptx, &jtx, job(1, "Anything good in there?", Vec::new()));
+        match prx.try_recv() {
+            Ok(PMsg::Ready { ev, .. }) => assert!(ev.cached && text(&ev.segments) == "أي شيء جيد هناك؟"),
+            _ => panic!("a hit goes to the presenter"),
+        }
+        assert!(jrx.try_recv().is_err(), "no translator job for a hit");
+        // the next line, read in part: taken for the expected line, its whole Arabic shown
+        let look = {
+            let m = memory.lock().unwrap();
+            assert!(known_reading(&m, "subtitles", "Yeah, like seven things my"));
+            expected_line(&m, "subtitles", "Yeah, like seven things my").unwrap()
+        };
+        send_line(&ctx, &c, &ptx, &jtx, job(2, "Yeah, like seven things my", vec![look]));
+        match prx.try_recv() {
+            Ok(PMsg::Ready { ev, .. }) => assert_eq!(text(&ev.segments), "نعم، سبعة أشياء فوّتها محاميّ الغبي."),
+            _ => panic!("the expected line goes to the presenter"),
+        }
+        // a line the memory hasn't got: to the translator
+        send_line(&ctx, &c, &ptx, &jtx, job(3, "Something nobody said.", Vec::new()));
+        assert!(prx.try_recv().is_err() && jrx.try_recv().is_ok());
+    }
+}
