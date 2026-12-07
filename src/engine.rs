@@ -254,7 +254,8 @@ fn median(v: &[f64]) -> f64 {
 }
 
 /// A text's letter height as a fraction of the frame, measured so its own letters don't change it: the
-/// 90th percentile of the heights of its words of three letters or more, from the lines that have
+/// median height of its words of three letters or more (the median, as the words of any reading were
+/// measured before: the sizes the pages draw at are matched to it), from the lines that have
 /// `min_words` such words or more (a short reply, "OK.", "we are", measured a size smaller). None
 /// when no line has.
 fn text_height(words: &[Word], fh: u32, min_words: usize) -> Option<f64> {
@@ -276,8 +277,7 @@ fn text_height(words: &[Word], fh: u32, min_words: usize) -> Option<f64> {
         return None;
     }
     hs.sort_unstable();
-    let i = ((hs.len() as f64 * 0.9).ceil() as usize).clamp(1, hs.len()) - 1;
-    Some(hs[i] as f64 / fh as f64)
+    Some(hs[hs.len() / 2] as f64 / fh as f64)
 }
 
 /// The words' median height as a fraction of the frame (0 when none): a reading's size when nothing
@@ -3929,7 +3929,7 @@ mod size_lock_tests {
     #[test]
     fn the_size_is_measured_on_full_lines() {
         let fh = 1000;
-        // the tall words of the full lines; the short words and the short line left out
+        // the long words of the full lines; the short words and the short line left out
         let words = vec![
             word("Hey", 0, 20),
             word("you", 0, 24),
@@ -3939,7 +3939,7 @@ mod size_lock_tests {
             word("OK.", 1, 40),
             word("No", 1, 40),
         ];
-        assert_eq!(text_height(&words, fh, 3), Some(0.030));
+        assert_eq!(text_height(&words, fh, 3), Some(0.025));
         // a short reply alone: not measured
         assert_eq!(text_height(&words[5..], fh, 3), None);
         assert_eq!(text_height(&[word("we", 0, 15), word("are", 0, 15)], fh, 3), None);
