@@ -12,8 +12,9 @@
 //!                      text, read if present; the app never writes it).
 //! Files from before encryption (`memory.jsonl`, `memory-<lang>.jsonl`) are converted once, then removed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
+use std::time::{Duration, Instant};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,14 @@ use serde::{Deserialize, Serialize};
 use crate::secure;
 use crate::translate::Segments;
 
+/// A remembered line. As a pack line (JSON, one per line in the downloaded packs and their changes):
+/// `{"en", "ar", "source"}`, and two optional fields (older apps ignore them):
+///  - `"n"`: the line's place in the game's order (one conversation's lines have consecutive numbers):
+///    the lines with the next numbers are the ones expected after it (`Memory::expected`);
+///  - `"alt": [{"ar": "...", "after": ["<English line>", ...]}]`: another Arabic for the same English,
+///    used instead of `"ar"` when one of its `"after"` lines (keyed with `key_of`) was shown in the
+///    last minute, in any area (several: the most recently shown wins) — one English line, feminine in
+///    Lucia's scenes and masculine in Jason's.
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Entry {
     /// normalised English key
@@ -29,6 +38,34 @@ pub struct Entry {
     pub ar: String,
     /// which translator made it ("claude", "deepl", "local", "phrasebook", "reviewed" …)
     pub source: String,
+    /// its place in the game's order (packs only)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n: Option<u64>,
+    /// other Arabic for other scenes (packs only)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alt: Vec<Alt>,
+}
+
+/// Another Arabic for a line, used after one of the `after` lines (see `Entry`).
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+pub struct Alt {
+    pub ar: String,
+    #[serde(default)]
+    pub after: Vec<String>,
+}
+
+/// How long a line shown counts for the alternative translations (`Alt::after`).
+const ALT_FOR: Duration = Duration::from_secs(60);
+/// How long the lines after the last one matched in an area are expected.
+const EXPECT_FOR: Duration = Duration::from_secs(20);
+/// A line that comes this many times in the game's order or more predicts nothing ("Okay.").
+const PREDICT_MAX_PLACES: usize = 20;
+
+/// What an area expects next: its last two lines matched, and how many lines since weren't expected.
+#[derive(Default)]
+struct Expect {
+    last: Vec<(String, Instant)>,
+    misses: u32,
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -63,6 +100,14 @@ pub struct Memory {
     use_packs: bool,
     /// the near match found for recent texts (None: none close enough), until the memory changes
     near_cache: std::cell::RefCell<HashMap<String, Option<String>>>,
+    /// the pack's lines in the game's order (`Entry::n`): place -> key
+    order: BTreeMap<u64, String>,
+    /// each key's places in that order
+    places: HashMap<String, Vec<u64>>,
+    /// when each line was last shown (any area): the alternative translations' context
+    recent: HashMap<String, Instant>,
+    /// by area: what's expected next
+    expects: HashMap<String, Expect>,
 }
 
 /// How many texts' near matches are kept (then all are forgotten and found again).
@@ -303,6 +348,24 @@ pub(crate) const MIN_NEAR: usize = 4;
 /// How many letters of junk may be read at each end of a line (an icon or a HUD word read as letters).
 const JUNK: usize = 10;
 
+/// How much a reading (`key`, and its `variants` without junk at the ends) is the line `line`: 1 for a
+/// start of it (two words and ten letters at least; the last word may be cut), else its likeness
+/// (`ocr_similarity`, the best of the variants). None for a line too short to be found this way.
+fn line_score(key: &str, line: &str, variants: &[String]) -> Option<f64> {
+    let bare = |t: &str| t.replace(' ', "");
+    let lb = bare(line);
+    if lb.chars().count() < MIN_NEAR {
+        return None;
+    }
+    let r: Vec<&str> = key.split(' ').collect();
+    let c: Vec<&str> = line.split(' ').collect();
+    let letters: usize = r.iter().map(|w| w.chars().count()).sum();
+    if r.len() >= 2 && letters >= 10 && c.len() >= r.len() && c[..r.len() - 1] == r[..r.len() - 1] && c[r.len() - 1].starts_with(r[r.len() - 1]) {
+        return Some(1.0);
+    }
+    Some(variants.iter().map(|v| ocr_similarity(&bare(v), &lb)).fold(0.0, f64::max))
+}
+
 /// Segments -> template (icons -> {n}, coloured runs -> <cK>…</cK>).
 fn to_template(segs: &Segments) -> String {
     let (mut out, mut icon, mut col) = (String::new(), 0, 0);
@@ -426,7 +489,7 @@ impl Memory {
                 }
             }
         }
-        let mut m = Self { dir, lang: lang.to_string(), path, map: HashMap::new(), index: HashMap::new(), hits: 0, misses: 0, hit_ms: 0.0, miss_ms: 0.0, packs: HashMap::new(), use_packs: true, near_cache: Default::default() };
+        let mut m = Self { dir, lang: lang.to_string(), path, map: HashMap::new(), index: HashMap::new(), hits: 0, misses: 0, hit_ms: 0.0, miss_ms: 0.0, packs: HashMap::new(), use_packs: true, near_cache: Default::default(), order: BTreeMap::new(), places: HashMap::new(), recent: HashMap::new(), expects: HashMap::new() };
         for (k, e) in map {
             m.insert(k, e);
         }
@@ -602,13 +665,170 @@ impl Memory {
     /// The remembered Arabic for this line (with this frame's icons and colours) and its source.
     /// A near match (another line, a little different) gets this line's number: see `renumbered`.
     pub fn get(&self, line: &str, icons: &[String], phrases: &[(String, String)]) -> Option<(Segments, String)> {
+        self.lookup(line, icons, phrases).map(|(segs, src, _)| (segs, src))
+    }
+
+    /// `get`, with the key of the line found (to tell `seen` when it's shown).
+    pub fn lookup(&self, line: &str, icons: &[String], phrases: &[(String, String)]) -> Option<(Segments, String, String)> {
         let key = key_of(line);
         if key.is_empty() {
             return None;
         }
         let e = self.find(&key)?;
-        let ar = if e.en == key { e.ar.clone() } else { renumbered(&e.ar, line)? };
-        Some((fill(&ar, icons, phrases), e.source.clone()))
+        let ar = self.arabic_of(e);
+        let ar = if e.en == key { ar.to_string() } else { renumbered(ar, line)? };
+        Some((fill(&ar, icons, phrases), e.source.clone(), e.en.clone()))
+    }
+
+    /// A line's Arabic for now: an alternative one when one of its `after` lines was shown in the last
+    /// minute (the most recently shown first), else its own.
+    fn arabic_of<'a>(&self, e: &'a Entry) -> &'a str {
+        let mut best: Option<(Instant, &str)> = None;
+        for a in &e.alt {
+            for k in &a.after {
+                if let Some(&t) = self.recent.get(k).filter(|t| t.elapsed() < ALT_FOR) {
+                    if best.is_none_or(|(b, _)| t > b) {
+                        best = Some((t, a.ar.as_str()));
+                    }
+                }
+            }
+        }
+        best.map_or(e.ar.as_str(), |(_, ar)| ar)
+    }
+
+    /// A line was shown (its key, as `lookup` gave it) in this area: the context of the alternative
+    /// translations, and what the area expects next. Whether it was one of the lines expected.
+    pub fn seen(&mut self, area: &str, key: &str) -> bool {
+        let now = Instant::now();
+        if self.recent.len() > 4096 {
+            self.recent.retain(|_, t| t.elapsed() < ALT_FOR);
+        }
+        self.recent.insert(key.to_string(), now);
+        if area.is_empty() {
+            return false;
+        }
+        let expected = self.expected(area).iter().any(|(k, _)| k == key);
+        let e = self.expects.entry(area.to_string()).or_default();
+        if expected {
+            e.misses = 0;
+        } else if !e.last.is_empty() {
+            e.misses += 1;
+        }
+        // (two lines not expected: the conversation went on elsewhere; this one starts the next)
+        if e.misses >= 2 {
+            e.last.clear();
+            e.misses = 0;
+        }
+        e.last.retain(|(k, _)| k != key);
+        e.last.push((key.to_string(), now));
+        if e.last.len() > 2 {
+            e.last.remove(0);
+        }
+        expected
+    }
+
+    /// A line was shown in this area that's none the memory has (the translator's): not expected.
+    pub fn unexpected(&mut self, area: &str) {
+        if let Some(e) = self.expects.get_mut(area).filter(|e| !e.last.is_empty()) {
+            e.misses += 1;
+            if e.misses >= 2 {
+                e.last.clear();
+                e.misses = 0;
+            }
+        }
+    }
+
+    /// The lines after this one in the game's order (the next three, weighted 1, ½ and ¼, divided by how
+    /// many places it has). None for a line said all over the game (more than PREDICT_MAX_PLACES places),
+    /// or a short one ("Okay.", "Yeah, sure."): what follows it here says nothing.
+    fn successors(&self, key: &str) -> Vec<(String, f64)> {
+        let Some(ns) = self.places.get(key) else { return Vec::new() };
+        if ns.len() > PREDICT_MAX_PLACES || (key.split(' ').count() < 3 && key.chars().count() < 12) {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, f64)> = Vec::new();
+        for &n in ns {
+            for (i, (_, k)) in self.order.range(n + 1..).take(3).enumerate() {
+                let w = [1.0, 0.5, 0.25][i] / ns.len() as f64;
+                match out.iter_mut().find(|(o, _)| o == k) {
+                    Some(o) => o.1 = o.1.max(w),
+                    None => out.push((k.clone(), w)),
+                }
+            }
+        }
+        out
+    }
+
+    /// The lines expected next in an area: the ones after its last two lines matched (the older one's
+    /// at half weight), for EXPECT_FOR after each.
+    pub fn expected(&self, area: &str) -> Vec<(String, f64)> {
+        let Some(e) = self.expects.get(area) else { return Vec::new() };
+        let mut out: Vec<(String, f64)> = Vec::new();
+        for (i, (k, at)) in e.last.iter().rev().enumerate() {
+            if at.elapsed() >= EXPECT_FOR {
+                continue;
+            }
+            let f = if i == 0 { 1.0 } else { 0.5 };
+            for (s, w) in self.successors(k) {
+                match out.iter_mut().find(|(o, _)| *o == s) {
+                    Some(o) => o.1 = o.1.max(w * f),
+                    None => out.push((s, w * f)),
+                }
+            }
+        }
+        out
+    }
+
+    /// The expected line (see `expected`) a reading is, when the memory doesn't know it as it reads: a
+    /// start of it (two words and ten letters at least: the line read before it's all there, or its last
+    /// word misread), or 75 % alike (junk at its ends left out), ahead of the next best by 8 points. Not
+    /// when the reading is another line of the memory's, exactly. `sentence`: without a speaker's name.
+    pub fn expect_match(&self, area: &str, sentence: &str) -> Option<String> {
+        let cands = self.expected(area);
+        if cands.is_empty() {
+            return None;
+        }
+        let key = key_of(sentence);
+        if key.is_empty() {
+            return None;
+        }
+        if self.map.contains_key(&key) {
+            return cands.iter().any(|(k, _)| *k == key).then_some(key);
+        }
+        let mut scored: Vec<(f64, &str)> = cands.iter().filter_map(|(k, _)| Some((line_score(&key, k, &self.junk_trimmed(&key))?, k.as_str()))).collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let (best, k) = *scored.first()?;
+        let second = scored.get(1).map_or(0.0, |s| s.0);
+        (best >= 0.75 && best - second >= 0.08).then(|| k.to_string())
+    }
+
+    /// A reviewed line a reading of an instruction is (GTA VI fades its instructions in with a glow: the
+    /// first readings are garbled or cut): as `expect_match`, among the reviewed lines with its rarest
+    /// words. Its key.
+    pub fn reviewed_like(&self, line: &str) -> Option<String> {
+        let key = key_of(line);
+        if key.split(' ').count() < 2 {
+            return None;
+        }
+        let mut words: Vec<String> = key.split(' ').map(fold).collect();
+        words.sort_unstable();
+        words.dedup();
+        let mut known: Vec<&Vec<String>> = words.iter().filter_map(|w| self.index.get(w)).collect();
+        known.sort_unstable_by_key(|keys| keys.len());
+        let mut cands: Vec<&str> = known.iter().take(RARE_WORDS).flat_map(|keys| keys.iter().map(String::as_str)).collect();
+        cands.sort_unstable();
+        cands.dedup();
+        let variants = self.junk_trimmed(&key);
+        let mut scored: Vec<(f64, &str)> = cands
+            .into_iter()
+            .take(NEAR_TRIES * 4)
+            .filter(|k| self.map.get(*k).is_some_and(|e| e.source == "reviewed"))
+            .filter_map(|k| Some((line_score(&key, k, &variants)?, k)))
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let (best, k) = *scored.first()?;
+        let second = scored.iter().find(|s| s.1 != k).map_or(0.0, |s| s.0);
+        (best >= 0.75 && best - second >= 0.08).then(|| k.to_string())
     }
 
     /// A remembered line that starts with `start`, a line the game cut off ("Me again. Can't wait
@@ -735,7 +955,7 @@ impl Memory {
         if !trusted(source) && self.near_cached(&key, true).is_some() {
             return;
         }
-        let e = Entry { en: key.clone(), ar: to_template(segs), source: source.into() };
+        let e = Entry { en: key.clone(), ar: to_template(segs), source: source.into(), ..Default::default() };
         // (the same again adds nothing: the file only grows with what's new)
         if self.map.get(&key).is_some_and(|old| old.ar == e.ar && old.source == e.source) {
             return;
@@ -848,9 +1068,26 @@ impl Memory {
     pub fn set_shared(&mut self, lang: &str, entries: Vec<Entry>) {
         // (downloaded for another language: the player switched meanwhile; kept for a switch back)
         // (or not used now: kept for when they are)
+        let mut entries = entries;
+        for e in entries.iter_mut() {
+            for a in e.alt.iter_mut() {
+                for k in a.after.iter_mut() {
+                    *k = key_of(k);
+                }
+            }
+        }
         if lang != self.lang || !self.use_packs {
             self.packs.insert(lang.to_string(), entries);
             return;
+        }
+        // (the game's order, for the lines expected next)
+        self.order.clear();
+        self.places.clear();
+        for e in &entries {
+            if let Some(n) = e.n {
+                self.order.insert(n, e.en.clone());
+                self.places.entry(e.en.clone()).or_default().push(n);
+            }
         }
         // lines the last pack had and this one doesn't (taken out on the server): not used any more
         let gone: Vec<String> = {
@@ -968,21 +1205,21 @@ mod tests {
         let mut m = Memory::load(path.clone(), "ar");
         assert_eq!(m.get("get in the car", &[], &[]).unwrap().0[0].0, "اركب السيارة.");
         // a shared pack with "take cover": it wins, and the local line leaves the file
-        m.set_shared("ar", vec![Entry { en: "take cover".into(), ar: "احتمِ بساتر!".into(), source: "reviewed".into() }]);
+        m.set_shared("ar", vec![Entry { en: "take cover".into(), ar: "احتمِ بساتر!".into(), source: "reviewed".into(), ..Default::default() }]);
         assert_eq!(m.get("take cover", &[], &[]).unwrap().1, "reviewed");
         let m2 = Memory::load(path.clone(), "ar");
         assert!(m2.get("take cover", &[], &[]).is_none(), "the player's own line for it is gone");
         assert!(m2.get("follow me", &[], &[]).is_some(), "lines the pack doesn't have stay");
         // a pack for another language (the player switched languages meanwhile): not taken
         let mut m3 = Memory::load(path.clone(), "ar");
-        m3.set_shared("ar", vec![Entry { en: "take cover".into(), ar: "احتمِ بساتر!".into(), source: "reviewed".into() }]);
-        m3.set_shared("hi", vec![Entry { en: "follow me".into(), ar: "मेरे पीछे आओ".into(), source: "reviewed".into() }]);
+        m3.set_shared("ar", vec![Entry { en: "take cover".into(), ar: "احتمِ بساتر!".into(), source: "reviewed".into(), ..Default::default() }]);
+        m3.set_shared("hi", vec![Entry { en: "follow me".into(), ar: "मेरे पीछे आओ".into(), source: "reviewed".into(), ..Default::default() }]);
         assert_ne!(m3.get("follow me", &[], &[]).unwrap().1, "reviewed");
         // a line taken out of the pack on the server: not used any more
         m3.set_shared("ar", vec![]);
         assert!(m3.get("take cover", &[], &[]).is_none());
         // switching languages and back (before the next download): the download is used again
-        m3.set_shared("ar", vec![Entry { en: "take cover".into(), ar: "احتمِ بساتر!".into(), source: "reviewed".into() }]);
+        m3.set_shared("ar", vec![Entry { en: "take cover".into(), ar: "احتمِ بساتر!".into(), source: "reviewed".into(), ..Default::default() }]);
         m3.set_lang("hi");
         assert_eq!(m3.lang(), "hi");
         assert_eq!(m3.get("follow me", &[], &[]).unwrap().1, "reviewed", "hi's own download, kept from before");
@@ -996,7 +1233,7 @@ mod tests {
     fn ready_translations_off_leaves_the_pack_out_and_keeps_the_players_own_lines() {
         let path = std::env::temp_dir().join(format!("vi-translator-noshared-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
-        let reviewed = |en: &str, ar: &str| Entry { en: key_of(en), ar: ar.into(), source: "reviewed".into() };
+        let reviewed = |en: &str, ar: &str| Entry { en: key_of(en), ar: ar.into(), source: "reviewed".into(), ..Default::default() };
         let mut m = Memory::load(path.clone(), "ar");
         m.put("Follow me.", &vec![("اتبعني.".into(), None)], "claude");
         m.set_shared("ar", vec![reviewed("Take cover!", "احتمِ بساتر!")]);
@@ -1157,6 +1394,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
     }
 
+    fn pack_line(json: &str) -> Entry {
+        let mut e: Entry = serde_json::from_str(json).unwrap();
+        e.en = key_of(&e.en);
+        e
+    }
+
+    #[test]
+    fn an_alternative_arabic_follows_the_line_shown_before_it() {
+        let path = tmp().with_extension("alt");
+        let _ = std::fs::remove_dir_all(&path);
+        let mut m = Memory::load(path.clone(), "ar");
+        m.set_shared(
+            "ar",
+            vec![
+                pack_line(r#"{"en":"Are you ready?","ar":"هل أنت جاهز؟","source":"reviewed","alt":[{"ar":"هل أنتِ جاهزة؟","after":["Lucia, it's me."]}]}"#),
+                pack_line(r#"{"en":"Lucia, it's me.","ar":"لوسيا، هذا أنا.","source":"reviewed"}"#),
+                pack_line(r#"{"en":"Jason, it's me.","ar":"جيسون، هذا أنا.","source":"reviewed"}"#),
+            ],
+        );
+        let ar = |m: &Memory| slot_text(&m.get("Are you ready?", &[], &[]).unwrap().0);
+        assert_eq!(ar(&m), "هل أنت جاهز؟");
+        let (_, _, key) = m.lookup("Lucia, it’s me.", &[], &[]).unwrap();
+        m.seen("subtitles", &key);
+        assert_eq!(ar(&m), "هل أنتِ جاهزة؟", "after Lucia's line, in any area");
+        // (an old app reads the pack line as before; the memory file never gets the fields)
+        let plain: serde_json::Value = serde_json::to_value(Entry { en: "x".into(), ar: "y".into(), source: "local".into(), ..Default::default() }).unwrap();
+        assert_eq!(plain, serde_json::json!({"en": "x", "ar": "y", "source": "local"}));
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn the_line_after_the_last_one_is_expected_and_found_from_a_poor_reading() {
+        let path = tmp().with_extension("next");
+        let _ = std::fs::remove_dir_all(&path);
+        let mut m = Memory::load(path.clone(), "ar");
+        let line = |n: u64, en: &str, ar: &str| pack_line(&serde_json::json!({"en": en, "ar": ar, "source": "reviewed", "n": n}).to_string());
+        m.set_shared(
+            "ar",
+            vec![
+                line(99, "Anything good in there?", "أي شيء جيد هناك؟"),
+                line(100, "Yeah, like seven things my dumbass lawyer missed out.", "نعم، مثل سبعة أشياء فوّتها محاميّ الغبي."),
+                line(101, "Figures.", "طبيعي."),
+                line(102, "Same thing that happened to everyone else in here.", "مثلما حدث للجميع هنا."),
+                line(500, "Okay.", "حسنًا."),
+                line(501, "Figure it out.", "تدبّر أمرك."),
+            ],
+        );
+        let a = "subtitles";
+        // nothing matched yet: nothing expected
+        assert!(m.expect_match(a, "Yeah, like seven things my").is_none());
+        let (_, _, k) = m.lookup("Anything good in there?", &[], &[]).unwrap();
+        assert!(!m.seen(a, &k));
+        // a start of the next line, read before it's all there
+        assert_eq!(m.expect_match(a, "Yeah, like seven things my").as_deref(), Some("yeah like seven things my dumbass lawyer missed out"));
+        // a garbled reading of it
+        assert_eq!(m.expect_match(a, "Yeah, Iike seven thinqs my dumbas lawer mised out.").as_deref(), Some("yeah like seven things my dumbass lawyer missed out"));
+        let (_, _, k) = m.lookup("Yeah, like seven things my dumbass lawyer missed out.", &[], &[]).unwrap();
+        assert!(m.seen(a, &k), "it was expected");
+        // "Figures." misread: the expected one, not "Figure it out." far in the game
+        assert_eq!(m.expect_match(a, "Figurcs.").as_deref(), Some("figures"));
+        // an exact line of the memory's that isn't expected: not taken for the expected one
+        assert!(m.expect_match(a, "Figure it out.").is_none());
+        // a short line predicts nothing
+        let (_, _, k) = m.lookup("Okay.", &[], &[]).unwrap();
+        m.seen("other", &k);
+        assert!(m.expected("other").is_empty());
+        // two lines not expected: the expectation is gone
+        m.unexpected(a);
+        m.unexpected(a);
+        assert!(m.expected(a).is_empty());
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn a_glowing_instruction_finds_its_reviewed_line() {
+        let path = tmp().with_extension("instr");
+        let _ = std::fs::remove_dir_all(&path);
+        let mut m = Memory::load(path.clone(), "ar");
+        let rev = |en: &str, ar: &str| Entry { en: key_of(en), ar: ar.into(), source: "reviewed".into(), ..Default::default() };
+        m.set_shared("ar", vec![rev("Drive to the prison.", "قُد إلى السجن."), rev("Drive to the motel.", "قُد إلى الموتيل."), rev("Get in a vehicle.", "اركب مركبة.")]);
+        assert_eq!(m.reviewed_like("Drive tofthe pr.iSoi7").as_deref(), Some("drive to the prison"));
+        assert_eq!(m.reviewed_like("Get in a vehic").as_deref(), Some("get in a vehicle"));
+        // as near one as the other: none
+        assert!(m.reviewed_like("Drive to the").is_none());
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
     #[test]
     fn better_sources_are_not_overwritten() {
         let path = tmp().with_extension("3");
@@ -1201,7 +1525,7 @@ mod perf {
             let _ = std::fs::remove_dir_all(&path);
             Memory::load(path, "ar")
         };
-        let add = |m: &mut Memory, en: &str, ar: &str| m.insert(key_of(en), Entry { en: key_of(en), ar: ar.into(), source: "reviewed".into() });
+        let add = |m: &mut Memory, en: &str, ar: &str| m.insert(key_of(en), Entry { en: key_of(en), ar: ar.into(), source: "reviewed".into(), ..Default::default() });
         // the game's time token in a reviewed line, and another time: "16:24" read
         let mut m = fresh("a");
         add(&mut m, "The next bus is estimated to arrive at ~1T~.", "من المتوقع أن تصل الحافلة التالية في ~1T~.");
@@ -1227,7 +1551,7 @@ mod perf {
         let mut m = Memory::load(path.clone(), "ar");
         for i in 0..5000 {
             let en = format!("This is game line number {i} about the heist and the cops near the bank");
-            m.insert(key_of(&en), Entry { en: key_of(&en), ar: "نص".into(), source: "local".into() });
+            m.insert(key_of(&en), Entry { en: key_of(&en), ar: "نص".into(), source: "local".into(), ..Default::default() });
         }
         let t = std::time::Instant::now();
         let hit = m.knows("This is game line number 4321 about the heist and the cops near the bank");
