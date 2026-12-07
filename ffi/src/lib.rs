@@ -695,6 +695,12 @@ impl Engine {
         self.memory.lock().unwrap().clear();
     }
 
+    /// Forget only the lines the machine translators made (the reviewed and hand-written ones stay):
+    /// a misreading translated once no longer comes back ahead of the reviewed line.
+    pub fn memory_clear_machine(&self) {
+        self.memory.lock().unwrap().clear_machine();
+    }
+
     /// The game pages a game's script has, and the switches it declares (Game pages):
     /// {"pages": [{"id", "option"}], "options": [{"id", "name", "about", "on"}]}.
     pub fn page_options(&self, game: String) -> String {
