@@ -2014,6 +2014,37 @@ window.AS = (() => {
   // captured frames): ~0.65 left/top/bottom, ~1.2 right.
   const BOX_PAD = { left: 0.65, right: 1.2, bottom: 0.65, gap: 0.3 };
 
+  // The black box over the game's text reaches this far past the English (in English line heights): its
+  // descenders and accents, and a reading a little short of the letters, stay under it.
+  const COVER_PAD = { side: 0.8, top: 0.5, bottom: 0.5 };
+  // Two boxes [x, y, w, h] as one around both.
+  const unite = (a, b) => {
+    const x0 = Math.min(a[0], b[0]), y0 = Math.min(a[1], b[1]);
+    return [x0, y0, Math.max(a[0] + a[2], b[0] + b[2]) - x0, Math.max(a[1] + a[3], b[1] + b[3]) - y0];
+  };
+  // The same line: its start (`at`, Unix ms) as its black box and its translation have it.
+  const SAME_LINE_MS = 100;
+  const sameLine = (x, y) => !!(x && y && Math.abs(x - y) < SAME_LINE_MS);
+  // The black box last drawn in each area: for which line (`id`: its `at`), its own box (`own`, px), and the box
+  // of the line before kept up around it while its translation hasn't come (`held`). The same line's box never
+  // shrinks (a reading a few pixels narrower; its early box, then its translation's); a line not translated yet
+  // keeps the box that was up, grown over the new English and empty, not the English bare.
+  const covered = {};
+  // cov: { key: the area, id: the line's `at`, early: its translation not come yet }; r: the box for it now (px)
+  function coverFor(cov, r) {
+    if (!cov.key) return r;
+    const was = covered[cov.key];
+    let own = r, held = null;
+    if (was && sameLine(was.id, cov.id)) {
+      own = unite(r, was.own);
+      held = cov.early ? was.held : null;
+    } else if (was && cov.early) {
+      held = was.held ? unite(was.own, was.held) : was.own;
+    }
+    covered[cov.key] = { id: cov.id || 0, own, held };
+    return held ? unite(own, held) : own;
+  }
+
   // "Below the game's text box": put `box` right under the game's box — same left edge, at most the
   // same width (long Arabic wraps onto more lines, growing downward).
   // tb: English text block [x, y, w, h] as fractions of the frame; lineH: English line height
@@ -2062,7 +2093,7 @@ window.AS = (() => {
   // stacking up only: a single line replaced by the next grew the box for a moment, then shrank it }
   function placeAtText(box, placement, tb, lineH, W, H, ox, oy, areaW, areaH, gb, cov) {
     if (placement === "on_text" && tb) {
-      placeOnText(box, tb, lineH, W, H, ox, oy, gb, cov);
+      return placeOnText(box, tb, lineH, W, H, ox, oy, gb, cov);
     } else if (placement === "under_text") {
       if (gb) placeUnderGameBox(box, gb, lineH || (tb && tb[3]) || 0.03, W, H, ox, oy);
       else if (tb) placeUnderText(box, tb, lineH, W, H, ox, oy);
@@ -2081,27 +2112,29 @@ window.AS = (() => {
   // (cov.also) too. Without it as tall as the translation itself.
   function placeOnText(box, tb, lineH, W, H, ox, oy, gb, cov) {
     const lh = (lineH || tb[3]) * H;
+    // (the English with a margin all round, and the game's own box when found: both — the game's box alone was
+    // at times smaller than the English, found a little inside it)
     const around = (t, g, l) => {
-      if (g) return [g[0] * W, g[1] * H, g[2] * W, g[3] * H];
       const m = (l || t[3]) * H;
-      return [t[0] * W - BOX_PAD.left * m, t[1] * H - 0.35 * m, t[2] * W + 2 * BOX_PAD.left * m, t[3] * H + 0.7 * m];
+      const r = [t[0] * W - COVER_PAD.side * m, t[1] * H - COVER_PAD.top * m, t[2] * W + 2 * COVER_PAD.side * m, t[3] * H + (COVER_PAD.top + COVER_PAD.bottom) * m];
+      return g ? unite(r, [g[0] * W, g[1] * H, g[2] * W, g[3] * H]) : r;
     };
     let r = [tb[0] * W - BOX_PAD.left * lh, tb[1] * H, tb[2] * W + 2 * BOX_PAD.left * lh, tb[3] * H];
     let minH = 0;
     if (cov && cov.min) {
       r = around(tb, gb, lineH);
       const a = cov.also && cov.also.text_box ? around(cov.also.text_box, cov.also.game_box, cov.also.line_h) : null;
-      if (a) {
-        const x0 = Math.min(r[0], a[0]), y0 = Math.min(r[1], a[1]);
-        r = [x0, y0, Math.max(r[0] + r[2], a[0] + a[2]) - x0, Math.max(r[1] + r[3], a[1] + a[3]) - y0];
-      }
+      if (a) r = unite(r, a);
+      r = coverFor(cov, r);
       minH = r[3];
     }
+    // (its bottom on the English's bottom, growing upward when the translation needs more lines: centred on the
+    // English, it grew both ways, over the picture under the game's box)
     Object.assign(box.style, {
       position: "absolute",
       left: `${r[0] + r[2] / 2 - ox}px`,
-      top: `${r[1] + r[3] / 2 - oy}px`,
-      transform: "translate(-50%, -50%)",
+      top: `${r[1] + r[3] - oy}px`,
+      transform: "translate(-50%, -100%)",
       margin: "0",
       width: "max-content",
       minWidth: `${r[2]}px`,
@@ -2134,6 +2167,7 @@ window.AS = (() => {
         }
       }
     }
+    return r;
   }
 
   // A read area's effects (Read Areas; the defaults when it has none of its own: config.rs AreaFx). `all`: the
@@ -2161,6 +2195,13 @@ window.AS = (() => {
   // Returns null when `a` doesn't ride (or the look is over the game's text), else where its box goes:
   // { bottom, cx, maxW } in px of the picture.
   const RIDE_GAP = 0.35; // (of a line's height, between the block and the English, and inside the block)
+  // the English block's top for each riding block (px), moved only by more than this many line heights. (Measured
+  // on 24,000 lines of a recorded play-through: held this way the translation moved more than 5 px between lines
+  // of the same block size 645 times, against 844 following the top as read; placed from the block's bottom and
+  // its number of lines it moved more, the bottom changing with the letters going down and with misread lines
+  // under the block)
+  const RIDE_HOLD = 0.5;
+  const rideAt = {};
   function ridePlace(a, areas, fxAll, opts, shown, seen, W, H, measure) {
     if (coverLook(opts) || !followLook(opts) || !fxOf(fxAll, a.id).ride) return null;
     const lead = areas.find((x) => x.enabled && fxOf(fxAll, x.id).ride && fxOf(fxAll, x.id).stack_up) || a;
@@ -2169,7 +2210,15 @@ window.AS = (() => {
     const src = s && s.text_box ? s : has(e) && e.text_box ? e : null;
     const lh = ((src && src.line_h) || 0.025) * H;
     // line 1's top when no English is up: a line and its margin above the stacking area's bottom
-    const top = src ? src.text_box[1] * H : (lead.y + lead.h) * H - 2.2 * lh;
+    let top = (lead.y + lead.h) * H - 2.2 * lh;
+    if (src) {
+      // (the English block's top read again a few pixels off — a capital, a tall letter, a reading's box a little
+      // taller: where it was, the translation not shaking above it. A line more or less moves it)
+      const was = rideAt[lead.id];
+      top = src.text_box[1] * H;
+      if (was !== undefined && Math.abs(was - top) < RIDE_HOLD * lh) top = was;
+      rideAt[lead.id] = top;
+    }
     let bottom = top - RIDE_GAP * lh;
     if (a.id === lead.id) {
       for (const f of areas) {
@@ -2293,6 +2342,7 @@ window.AS = (() => {
     if (!src) {
       renderBox(box, [], baseStyle, k, 1, "", a);
       delete kept[a.id];
+      delete covered[a.id];
       return false;
     }
     // (the game's text and box where they were when read again a few pixels off: see `steady`)
@@ -2301,13 +2351,17 @@ window.AS = (() => {
     const L = look(a, styleOf(a, baseStyle), opts, tb);
     const parts = has && P.ride && !atText(L.placement) ? keptParts(ev) : null;
     if (!parts) delete kept[a.id];
+    // (where the black box went, px: see placeOnText)
+    let at = null;
     renderBox(box, has ? ev.segments : [], L.style, k, a.font_scale, L.placement, L.area, matchedPx(a, src.line_h, sizeH, L.placement === "on_text" ? coverMatch(a) : 0),
       { fadeMs: parts ? 0 : fx.fade_ms, empty: early, accent: fx.accent });
     if (parts) {
       drawKept(box, a, parts, ev, L.style, P.ride, P, fx.fade_ms, (src.line_h || 0.025) * P.H);
     } else if (atText(L.placement)) {
-      placeAtText(box, L.placement, tb, src.line_h, P.W, P.H, P.ox, P.oy, P.areaW, P.areaH, gbox,
-        { min: early || fx.cover_min, also: has && early === false && cover && coverLook(opts) && fx.cover_early && fx.stack_up ? cover : null });
+      // (the text seen since, under the box too: lines stacking up, or this line's English grown since it was sent)
+      const also = has && cover && coverLook(opts) && fx.cover_early && (fx.stack_up || sameLine(cover.at, ev.at)) ? cover : null;
+      at = placeAtText(box, L.placement, tb, src.line_h, P.W, P.H, P.ox, P.oy, P.areaW, P.areaH, gbox,
+        { min: early || fx.cover_min, also, key: a.id, id: src.at, early });
     } else if (P.ride) {
       placeRide(box, P.ride, P, fx.fade_ms);
     } else if (P.whole) {
@@ -2320,7 +2374,10 @@ window.AS = (() => {
     if (has && !P.ride) {
       // (and at the same size: the game's settings show the same line at each subtitle size picked — its black
       // box stayed as big as the first)
-      const key = ev.segments.map((s) => s[0]).join("") + "|" + P.W + "x" + P.H + "|" + ev.line_h;
+      // (and at the same place: the same translation for another line elsewhere — "Yeah." — went where the first was;
+      // and the black box grown since, over more of its English, as it is now)
+      const near = (v, k) => (v ? v.map((x) => Math.round(x * k)).join(",") : "");
+      const key = ev.segments.map((s) => s[0]).join("") + "|" + P.W + "x" + P.H + "|" + ev.line_h + "|" + near(tb, 200) + "|" + near(at, 1);
       const was = placed[a.id];
       if (was && was.key === key) {
         for (const p of PLACE_KEYS) box.style[p] = was.style[p];
