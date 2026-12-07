@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::secure;
 use crate::translate::Segments;
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Entry {
     /// normalised English key
     pub en: String,
@@ -67,8 +67,8 @@ pub struct Memory {
 
 /// How many texts' near matches are kept (then all are forgotten and found again).
 const NEAR_CACHE: usize = 2048;
-/// How many of a text's rarest words find the lines it's compared with.
-const RARE_WORDS: usize = 3;
+/// How many of a text's rarest words find the lines it's compared with (one may be a junk word read with it).
+const RARE_WORDS: usize = 4;
 /// How many of those lines (most words in common first) are compared letter by letter (many: a line
 /// misread twice, "Get ih your vehiéle", shares only its common words with its own, among hundreds alike).
 const NEAR_TRIES: usize = 600;
@@ -83,6 +83,22 @@ fn rank(source: &str) -> u8 {
         "libre" => 2,
         _ => 1, // local model
     }
+}
+
+/// A line from a person (reviewed, or hand-written in the phrasebook), not from a machine translator.
+fn trusted(source: &str) -> bool {
+    rank(source) >= rank("phrasebook")
+}
+
+/// A word as the word index holds it: as the OCR misreads it the same ("figure5" and "figures", "i'rn"
+/// and "i'm"), so a line read with a letter mixed up is still found by its words.
+fn fold(w: &str) -> String {
+    w.replace("rn", "m").chars().map(|c| match c {
+        'i' | '1' => 'l',
+        '0' => 'o',
+        '5' => 's',
+        c => c,
+    }).collect()
 }
 
 /// The numbers in a text, in order: "16:24", "4", "1,500", "3.5" (Arabic-Indic digits too), each with
@@ -104,7 +120,11 @@ fn numbers(t: &str) -> Vec<(usize, usize)> {
             j += 1;
         }
         let end = cs.get(j).map_or(t.len(), |c| c.0);
-        out.push((start, end));
+        // (a digit inside a word is a letter the OCR misread — "spl1nts", "Figure5" — not a number)
+        let in_word = i > 0 && cs[i - 1].1.is_ascii_alphabetic();
+        if !in_word {
+            out.push((start, end));
+        }
         i = j;
     }
     out
@@ -195,9 +215,10 @@ fn icons_apart(line: &str) -> String {
 }
 
 /// Lower-case words; icons "⟦n⟧" -> "{n}" (renumbered in order, each a word of its own even stuck to
-/// text); punctuation dropped.
+/// text); punctuation dropped. The OCR's apostrophes made plain first ("don’t", "don`t" -> "don't"):
+/// the reviewed lines have the straight one, and a curly one dropped made "dont", a line they don't have.
 pub fn key_of(line: &str) -> String {
-    let line = &icons_apart(line);
+    let line = &icons_apart(&crate::ocr::plain_marks(line));
     let mut out = Vec::new();
     let mut icon = 0;
     for tok in line.split_whitespace() {
@@ -233,6 +254,54 @@ fn similarity(a: &str, b: &str) -> f64 {
     }
     1.0 - prev[b.len()] as f64 / a.len().max(b.len()) as f64
 }
+
+/// Characters the OCR takes for each other ("l", "I" and "1"; "0" and "O"; "5" and "S"): in a key
+/// (lower case) a change from one to the other costs a quarter of another letter's.
+fn confusable(a: char, b: char) -> bool {
+    let group = |c: char| match c {
+        'l' | 'i' | '1' => 1,
+        '0' | 'o' => 2,
+        '5' | 's' => 3,
+        _ => 0,
+    };
+    let g = group(a);
+    g != 0 && g == group(b)
+}
+
+/// The cost of a change between two characters the OCR mixes up.
+const CONFUSED: f64 = 0.25;
+
+/// `similarity` as the OCR misreads: "rn" read for "m" is no difference, and a confusable letter
+/// (`confusable`) a small one. Short lines can then take a near match at 88 %.
+pub(crate) fn ocr_similarity(a: &str, b: &str) -> f64 {
+    let norm = |t: &str| t.replace("rn", "m");
+    let (a, b): (Vec<char>, Vec<char>) = (norm(a).chars().collect(), norm(b).chars().collect());
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let mut prev: Vec<f64> = (0..=b.len()).map(|j| j as f64).collect();
+    for i in 1..=a.len() {
+        let mut cur = vec![i as f64; b.len() + 1];
+        for j in 1..=b.len() {
+            let sub = if a[i - 1] == b[j - 1] {
+                0.0
+            } else if confusable(a[i - 1], b[j - 1]) {
+                CONFUSED
+            } else {
+                1.0
+            };
+            cur[j] = (prev[j] + 1.0).min(cur[j - 1] + 1.0).min(prev[j - 1] + sub);
+        }
+        prev = cur;
+    }
+    1.0 - prev[b.len()] / a.len().max(b.len()) as f64
+}
+
+/// The fewest letters a line found by a near match (or a prefix, or as the line expected next) has.
+pub(crate) const MIN_NEAR: usize = 4;
+
+/// How many letters of junk may be read at each end of a line (an icon or a HUD word read as letters).
+const JUNK: usize = 10;
 
 /// Segments -> template (icons -> {n}, coloured runs -> <cK>…</cK>).
 fn to_template(segs: &Segments) -> String {
@@ -326,7 +395,10 @@ impl Memory {
         };
         if let Ok(text) = std::fs::read_to_string(&path) {
             for line in text.lines() {
-                if let Some(e) = secure::open(&kind, line).and_then(|j| serde_json::from_str::<Entry>(&j).ok()) {
+                if let Some(mut e) = secure::open(&kind, line).and_then(|j| serde_json::from_str::<Entry>(&j).ok()) {
+                    // (keyed again: a line saved before the keys changed — a curly apostrophe dropped — is
+                    // found under the key it has now)
+                    e.en = key_of(&e.en);
                     add(e, &mut map);
                 }
             }
@@ -338,7 +410,8 @@ impl Memory {
             if append_sealed(&path, &kind, moved.iter().map(|e| serde_json::to_string(e).unwrap_or_default())) {
                 let _ = std::fs::remove_file(&legacy);
             }
-            for e in moved {
+            for mut e in moved {
+                e.en = key_of(&e.en);
                 add(e, &mut map);
             }
         }
@@ -364,7 +437,7 @@ impl Memory {
         self.near_cache.get_mut().clear();
         if self.map.remove(key).is_some() {
             for w in key.split(' ') {
-                if let Some(keys) = self.index.get_mut(w) {
+                if let Some(keys) = self.index.get_mut(&fold(w)) {
                     keys.retain(|k| k != key);
                 }
             }
@@ -374,82 +447,151 @@ impl Memory {
     fn insert(&mut self, key: String, e: Entry) {
         self.near_cache.get_mut().clear();
         if !self.map.contains_key(&key) {
-            let mut words: Vec<&str> = key.split(' ').collect();
+            let mut words: Vec<String> = key.split(' ').map(fold).collect();
             words.sort_unstable();
             words.dedup();
             for w in words {
-                self.index.entry(w.to_string()).or_default().push(key.clone());
+                self.index.entry(w).or_default().push(key.clone());
             }
         }
         self.map.insert(key, e);
     }
 
-    /// Best entry for this English: exact key, else a close one (≥ 86–92 %, same number of icons).
+    /// Best entry for this English: exact key, else a close one (≥ 86–88 %, same number of icons).
+    /// A reviewed line comes before a machine one: an exact key the translator made (a misreading
+    /// translated once and remembered under it) gives way to a reviewed line near it, and of the near
+    /// lines a reviewed one is taken first.
     /// A near match is looked for once per text: the answer is kept (`near_cache`) until the
     /// memory changes, as the same subtitle is read again on every pass while it's on screen.
     fn find(&self, key: &str) -> Option<&Entry> {
         if let Some(e) = self.map.get(key) {
-            return Some(e);
-        }
-        let known = self.near_cache.borrow().get(key).cloned();
-        let found = match known {
-            Some(found) => found,
-            None => {
-                let found = self.near(key);
-                let mut cache = self.near_cache.borrow_mut();
-                if cache.len() >= NEAR_CACHE {
-                    cache.clear();
-                }
-                cache.insert(key.to_string(), found.clone());
-                found
+            if trusted(&e.source) {
+                return Some(e);
             }
-        };
-        found.and_then(|k| self.map.get(&k))
+            return self.near_cached(key, true).and_then(|k| self.map.get(&k)).or(Some(e));
+        }
+        self.near_cached(key, false).and_then(|k| self.map.get(&k))
     }
 
-    /// The key of the line closest to `key`, if one is close enough. Only lines that share one of
-    /// `key`'s rarest words are compared (via the word index): a line that shares none of its few
-    /// rarest words isn't that line. Counting every line with "the" or "you" in it, as before, took
-    /// 24 ms for a near hit and 140 ms for a miss in a memory of 400,000 lines.
-    fn near(&self, key: &str) -> Option<String> {
-        let mut words: Vec<&str> = key.split(' ').collect();
+    /// `near`, its answer kept for the next readings of the same text.
+    fn near_cached(&self, key: &str, trusted_only: bool) -> Option<String> {
+        let ck = if trusted_only { format!("\u{1}{key}") } else { key.to_string() };
+        if let Some(found) = self.near_cache.borrow().get(&ck) {
+            return found.clone();
+        }
+        let found = self.near(key, trusted_only);
+        let mut cache = self.near_cache.borrow_mut();
+        if cache.len() >= NEAR_CACHE {
+            cache.clear();
+        }
+        cache.insert(ck, found.clone());
+        found
+    }
+
+    /// The key of the line closest to `key`, if one is close enough (a reviewed one first; only
+    /// reviewed ones: `trusted_only`). Only lines that share one of `key`'s rarest words are compared
+    /// (via the word index): a line that shares none of its few rarest words isn't that line. Counting
+    /// every line with "the" or "you" in it, as before, took 24 ms for a near hit and 140 ms for a miss
+    /// in a memory of 400,000 lines.
+    /// A word or two of junk read at the line's start or end ("!IOOKER Get in the car", "… here. LOOT"),
+    /// up to JUNK letters each side, is left out too: the line is also compared without them.
+    fn near(&self, key: &str, trusted_only: bool) -> Option<String> {
+        let variants = self.junk_trimmed(key);
+        let mut words: Vec<String> = key.split(' ').map(fold).collect();
         words.sort_unstable();
         words.dedup();
         // (words the memory doesn't have at all are left out: OCR noise, "Yepr", "cometo")
-        let mut known: Vec<&Vec<String>> = words.iter().filter_map(|w| self.index.get(*w)).collect();
+        let mut known: Vec<&Vec<String>> = words.iter().filter_map(|w| self.index.get(w)).collect();
         known.sort_unstable_by_key(|keys| keys.len());
         let icons = key.matches('{').count();
         let len = key.chars().count() as f64;
-        // (lines of about the same length only: can't be that alike otherwise)
+        let shortest = variants.iter().map(|v| v.chars().count()).min().unwrap_or(0) as f64;
+        // (lines of about the same length only: can't be that alike otherwise; as short as the line
+        // without its junk)
         let fits = |k: &str| {
             let kl = k.chars().count() as f64;
-            (kl - len).abs() <= len * 0.15 + 2.0 && k.matches('{').count() == icons
+            kl <= len + len * 0.15 + 2.0 && kl >= shortest - shortest * 0.15 - 2.0 && k.matches('{').count() == icons
         };
         let mut shared: HashMap<&str, usize> = HashMap::new();
         for keys in known.iter().take(RARE_WORDS) {
             for k in keys.iter() {
                 if let Some(n) = shared.get_mut(k.as_str()) {
                     *n += 1;
-                } else if fits(k) {
+                } else if fits(k) && (!trusted_only || self.map.get(k).is_some_and(|e| trusted(&e.source))) {
                     shared.insert(k.as_str(), 1);
                 }
             }
         }
+        // (the line without its junk, word for word: one of the memory's)
+        for v in variants.iter().skip(1) {
+            if self.map.get(v).is_some_and(|e| !trusted_only || trusted(&e.source)) {
+                shared.insert(v.as_str(), usize::MAX);
+            }
+        }
         let mut cands: Vec<(&str, usize)> = shared.into_iter().collect();
         cands.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        // (best of all, and best reviewed)
         let mut best: Option<(f64, &str)> = None;
+        let mut best_trusted: Option<(f64, &str)> = None;
         // compared without spaces (a lost or extra space is no difference); long lines may differ a
         // little more than short ones, where one letter can change the meaning
         let bare = |t: &str| t.replace(' ', "");
-        let key_bare = bare(key);
-        let need_sim = if key_bare.chars().count() >= 12 { 0.86 } else { 0.92 };
+        let bare_variants: Vec<(String, f64)> = variants.iter().map(|v| (bare(v), v.chars().count() as f64)).collect();
         for (k, _) in cands.into_iter().take(NEAR_TRIES) {
-            let s = similarity(&bare(k), &key_bare);
-            if s >= need_sim && best.is_none_or(|(b, _)| s > b) {
+            let kb = bare(k);
+            // (a line of three letters or fewer — "her", "occ" — only as it is: junk read near one
+            // came out as "هي!!")
+            if kb.chars().count() < MIN_NEAR {
+                continue;
+            }
+            let kl = k.chars().count() as f64;
+            // (the whole line as read first: a line alike with the junk in beats one alike without it —
+            // "hey jason get in the car" is not "get in the car")
+            let mut s = 0.0f64;
+            for (i, (vb, vl)) in bare_variants.iter().enumerate() {
+                if (kl - vl).abs() > vl * 0.15 + 2.0 {
+                    continue;
+                }
+                let need = if vb.chars().count() >= 12 { 0.86 } else { 0.88 };
+                let v = ocr_similarity(&kb, vb);
+                if v >= need {
+                    s = s.max(if i == 0 { v + 1.0 } else { v });
+                }
+            }
+            if s == 0.0 {
+                continue;
+            }
+            if best.is_none_or(|(b, _)| s > b) {
                 best = Some((s, k));
             }
+            if self.map.get(k).is_some_and(|e| trusted(&e.source)) && best_trusted.is_none_or(|(b, _)| s > b) {
+                best_trusted = Some((s, k));
+            }
         }
-        best.map(|(_, k)| k.to_string())
+        best_trusted.or(best).map(|(_, k)| k.to_string())
+    }
+
+    /// The key, then the key without a word or two at its start, its end or both (up to JUNK letters on
+    /// each side), at least two words and eight letters left: a line read with junk around it is also
+    /// compared without it. The words left out are junk: words no line has ("iooker", "nient"), or four
+    /// letters at most ("LOOT", "Alen I"); "Hey Jason" in front stays.
+    fn junk_trimmed(&self, key: &str) -> Vec<String> {
+        let w: Vec<&str> = key.split(' ').filter(|w| !w.is_empty()).collect();
+        let mut out = vec![key.to_string()];
+        let letters = |ws: &[&str]| ws.iter().map(|x| x.chars().count()).sum::<usize>();
+        let junk = |ws: &[&str]| letters(ws) <= JUNK && (letters(ws) <= 4 || ws.iter().all(|x| !self.index.contains_key(&fold(x))));
+        for a in 0..=2usize {
+            for b in 0..=2usize {
+                if a + b == 0 || a + b + 2 > w.len() {
+                    continue;
+                }
+                if !junk(&w[..a]) || !junk(&w[w.len() - b..]) || letters(&w[a..w.len() - b]) < 8 {
+                    continue;
+                }
+                out.push(w[a..w.len() - b].join(" "));
+            }
+        }
+        out
     }
 
     pub fn knows(&self, line: &str) -> bool {
@@ -482,7 +624,7 @@ impl Memory {
         if words.len() < 3 {
             return None;
         }
-        let rarest = words.iter().filter_map(|w| self.index.get(*w)).min_by_key(|keys| keys.len())?;
+        let rarest = words.iter().filter_map(|w| self.index.get(&fold(w))).min_by_key(|keys| keys.len())?;
         let head = words.join(" ");
         let mut best: Option<&Entry> = None;
         for k in rarest {
@@ -527,7 +669,7 @@ impl Memory {
             let mut ws = words.clone();
             ws.sort_unstable();
             ws.dedup();
-            ws.iter().filter_map(|w| self.index.get(*w)).collect()
+            ws.iter().filter_map(|w| self.index.get(&fold(w))).collect()
         };
         known.sort_unstable_by_key(|keys| keys.len());
         let mut shared: HashMap<&str, usize> = HashMap::new();
@@ -588,6 +730,11 @@ impl Memory {
         if self.map.get(&key).is_some_and(|old| rank(&old.source) > rank(source)) {
             return;
         }
+        // (a machine translation of a reading a reviewed line is near: not kept. Kept, it was found
+        // as an exact hit the next time, ahead of the reviewed line — "shin splints", translated twice)
+        if !trusted(source) && self.near_cached(&key, true).is_some() {
+            return;
+        }
         let e = Entry { en: key.clone(), ar: to_template(segs), source: source.into() };
         // (the same again adds nothing: the file only grows with what's new)
         if self.map.get(&key).is_some_and(|old| old.ar == e.ar && old.source == e.source) {
@@ -624,6 +771,30 @@ impl Memory {
         let _ = std::fs::remove_file(&self.path);
         let (packs, use_packs) = (std::mem::take(&mut self.packs), self.use_packs);
         *self = Self::load(self.dir.clone(), &self.lang);
+        self.use_packs = use_packs;
+        self.take_packs(packs);
+    }
+
+    /// Forget the lines the machine translators made (their memory file keeps only the reviewed and
+    /// hand-written ones): they're translated again, the reviewed lines first. The lines log stays.
+    pub fn clear_machine(&mut self) {
+        let kind = format!("memory/{}", self.lang);
+        if let Ok(text) = std::fs::read_to_string(&self.path) {
+            let kept: String = text
+                .lines()
+                .filter(|l| secure::open(&kind, l).and_then(|j| serde_json::from_str::<Entry>(&j).ok()).is_some_and(|e| trusted(&e.source)))
+                .map(|l| format!("{l}
+"))
+                .collect();
+            let tmp = self.path.with_extension("dat.tmp");
+            if std::fs::write(&tmp, kept).is_ok() {
+                let _ = std::fs::rename(&tmp, &self.path);
+            }
+        }
+        let (h, m, hm, mm) = (self.hits, self.misses, self.hit_ms, self.miss_ms);
+        let (packs, use_packs) = (std::mem::take(&mut self.packs), self.use_packs);
+        *self = Self::load(self.dir.clone(), &self.lang);
+        (self.hits, self.misses, self.hit_ms, self.miss_ms) = (h, m, hm, mm);
         self.use_packs = use_packs;
         self.take_packs(packs);
     }
@@ -716,7 +887,7 @@ impl Memory {
             .filter(|l| {
                 let gone = secure::open(&kind, l)
                     .and_then(|j| serde_json::from_str::<Entry>(&j).ok())
-                    .is_some_and(|e| keys.contains(e.en.as_str()));
+                    .is_some_and(|e| keys.contains(e.en.as_str()) || keys.contains(key_of(&e.en).as_str()));
                 removed += gone as usize;
                 !gone
             })
@@ -886,6 +1057,10 @@ mod tests {
         assert_eq!(key_of("{1}% done"), "{1} done");
         assert_eq!(key_of(&key_of("Love ya. {1}{2}{3}")), key_of("Love ya. {1}{2}{3}"));
         assert_eq!(key_of("a {b} {12x} c"), "a b 12x c");
+        // the OCR's apostrophes as the plain one: the reviewed lines have it
+        assert_eq!(key_of("Don\u{2019}t you dare."), "don't you dare");
+        assert_eq!(key_of("I\u{2018}m fine, y`all"), "i'm fine y'all");
+        assert_eq!(key_of(&key_of("Don\u{2019}t")), key_of("Don't"));
         let _ = std::fs::remove_dir_all(&path);
     }
 
@@ -923,6 +1098,62 @@ mod tests {
         m.put("Blame the pricks who called you out here!", &vec![("ألقِ باللوم على الأوغاد الذين استدعوك إلى هنا!".into(), None)], "local");
         assert!(m.knows("Blame the pricks who caled you out here"));
         assert!(!m.knows("Blame the cops who called you out here"));
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn ocr_slips_cost_little_and_junk_at_the_ends_is_left_out() {
+        let path = tmp().with_extension("ocr");
+        let _ = std::fs::remove_dir_all(&path);
+        let mut m = Memory::load(path.clone(), "ar");
+        let rev = |m: &mut Memory, en: &str, ar: &str| m.insert(key_of(en), Entry { en: key_of(en), ar: ar.into(), source: "reviewed".into(), ..Default::default() });
+        rev(&mut m, "Figures.", "طبيعي.");
+        rev(&mut m, "I'm coming.", "أنا قادم.");
+        rev(&mut m, "Same thing that happened to everyone else in here.", "مثلما حدث للجميع هنا.");
+        rev(&mut m, "Right, baby? She's fine.", "صح يا حبيبي؟ إنها بخير.");
+        // l/I/1, 0/O, rn/m: a short line hits with one of them misread
+        assert!(m.knows("Figure5."));
+        assert!(m.knows("l'rn coming."));
+        assert!(m.knows("I'm c0ming."));
+        assert!(!m.knows("I'm going."));
+        rev(&mut m, "Her!", "هي!!");
+        assert!(m.knows("Her.") && !m.knows("Hcr") && !m.knows("oo cc"), "a short line only as it is");
+        // junk read at the start or the end
+        assert_eq!(m.line_of("!IOOKER Same thing that happened to everyone else in here.").as_deref(), Some("same thing that happened to everyone else in here"));
+        assert_eq!(m.line_of("Right, baby? She's fine. LOOT").as_deref(), Some("right baby she's fine"));
+        assert_eq!(m.line_of("Right, baby? She's fine. Nient").as_deref(), Some("right baby she's fine"));
+        // (not a whole sentence before it)
+        assert!(m.line_of("Okay so tell me, right, baby? She's fine.").is_none());
+        rev(&mut m, "Come on in.", "تفضّل بالدخول.");
+        rev(&mut m, "Jason, wait.", "جيسون، انتظر.");
+        assert!(m.line_of("Hey Jason, come on in.").is_none(), "words a line has, in front: not junk");
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn a_machine_line_near_a_reviewed_one_is_not_kept_and_the_reviewed_one_wins() {
+        let path = tmp().with_extension("machine");
+        let _ = std::fs::remove_dir_all(&path);
+        let mut m = Memory::load(path.clone(), "ar");
+        m.set_shared("ar", vec![Entry { en: key_of("You got shin splints or something?"), ar: "هل عندك التهاب في الساق؟".into(), source: "reviewed".into(), ..Default::default() }]);
+        // a misreading the translator translated: not remembered, the reviewed line found
+        m.put("You got shin spl1nts or somethingg?", &vec![("شظايا الساق".into(), None)], "local");
+        assert_eq!(m.get("You got shin spl1nts or somethingg?", &[], &[]).unwrap().1, "reviewed");
+        // one kept from before (under its key, exact): the reviewed line near it comes first
+        let e = Entry { en: key_of("You got shin splnts or something?"), ar: "شظايا الساق".into(), source: "local".into(), ..Default::default() };
+        m.insert(e.en.clone(), e);
+        assert_eq!(m.get("You got shin splnts or something?", &[], &[]).unwrap().1, "reviewed");
+        // a line no reviewed one is near: kept
+        m.put("Totally different words here.", &vec![("كلمات".into(), None)], "local");
+        assert_eq!(m.get("Totally different words here.", &[], &[]).unwrap().1, "local");
+        // clearing the machine lines: the translator's gone, the reviewed and hand-written ones stay
+        m.put("Hand written line.", &vec![("سطر".into(), None)], "phrasebook");
+        m.clear_machine();
+        assert!(!m.knows("Totally different words here."));
+        assert!(m.knows("Hand written line."));
+        assert_eq!(m.get("You got shin splints or something?", &[], &[]).unwrap().1, "reviewed");
+        let m2 = Memory::load(path.clone(), "ar");
+        assert!(!m2.knows("Totally different words here.") && m2.knows("Hand written line."));
         let _ = std::fs::remove_dir_all(&path);
     }
 
