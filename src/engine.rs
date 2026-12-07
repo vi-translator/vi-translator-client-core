@@ -797,6 +797,47 @@ fn set_cover(sink: &dyn Sink, live: &Live, area: &str, cover: Option<serde_json:
     }
 }
 
+/// The box around words (crop pixels: x, y, w, h), None for none.
+fn words_box(words: &[Word]) -> Option<(u32, u32, u32, u32)> {
+    let x0 = words.iter().map(|w| w.rect.0).min()?;
+    let y0 = words.iter().map(|w| w.rect.1).min()?;
+    let x1 = words.iter().map(|w| w.rect.0 + w.rect.2).max()?;
+    let y1 = words.iter().map(|w| w.rect.1 + w.rect.3).max()?;
+    Some((x0, y0, x1 - x0, y1 - y0))
+}
+
+/// Two boxes ([x, y, w, h]) as one around both.
+fn union_box(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
+    [x0, y0, (a[0] + a[2]).max(b[0] + b[2]) - x0, (a[1] + a[3]).max(b[1] + b[3]) - y0]
+}
+
+/// A cover (see `Live::covers`) over `block` too, when the English block reaches out of its text box (by more
+/// than a pixel or two): its text box grown to hold both. None when it holds it already.
+fn cover_grown(cover: &serde_json::Value, block: [f64; 4]) -> Option<serde_json::Value> {
+    let tb: [f64; 4] = serde_json::from_value(cover.get("text_box")?.clone()).ok()?;
+    const SLACK: f64 = 0.002;
+    let out = block[0] < tb[0] - SLACK || block[1] < tb[1] - SLACK || block[0] + block[2] > tb[0] + tb[2] + SLACK || block[1] + block[3] > tb[1] + tb[3] + SLACK;
+    if !out {
+        return None;
+    }
+    let mut v = cover.clone();
+    v["text_box"] = serde_json::json!(union_box(tb, block));
+    Some(v)
+}
+
+/// A line's translation `ev` (seq `seq`) up in `area`: stored for the pages, and the black box over the text
+/// seen there taken down when that text is this line or one before it, in one step — a page reading the
+/// state between the two (the TV page asks every 20 ms) drew neither, the English bare (`overlay_state`
+/// reads them under the same lock). True when the box was taken down.
+fn hand_over(live: &Live, area: &str, seq: u64, ev: serde_json::Value) -> bool {
+    let mut shown = live.shown.lock().unwrap();
+    shown.insert(area.to_string(), ev);
+    let mut covers = live.covers.lock().unwrap();
+    let cover_seq = covers.get(area).map(|c| c["seq"].as_u64().unwrap_or(0));
+    cover_seq.is_some_and(|s| s != 0 && s <= seq) && covers.remove(area).is_some()
+}
+
 fn present_loop(sink: Arc<dyn Sink>, rx: mpsc::Receiver<PMsg>, live: Arc<Live>) {
     let mut p = Presenter { follow: true, ..Presenter::default() };
     let mut events: HashMap<(String, u64), (TranslationEvent, bool)> = HashMap::new();
@@ -840,20 +881,20 @@ fn present_loop(sink: Arc<dyn Sink>, rx: mpsc::Receiver<PMsg>, live: Arc<Live>) 
                         } else {
                             keepers.remove(&area);
                         }
-                        // (the text seen there is this line, or one before it: its translation is up now)
-                        let cover_seq = live.covers.lock().unwrap().get(&area).map(|c| c["seq"].as_u64().unwrap_or(0));
-                        if cover_seq.is_some_and(|s| s != 0 && s <= seq) {
-                            set_cover(&*sink, &live, &area, None);
-                        }
                         let ar: String = ev
                             .segments
                             .iter()
                             .map(|(t, c)| if c.as_deref().is_some_and(|c| c.starts_with("icon:")) { "🎮" } else { t.as_str() })
                             .collect();
                         live.on_screen.lock().unwrap().insert(area.clone(), serde_json::json!({ "en": ev.en, "ar": ar.trim() }));
-                        live.shown.lock().unwrap().insert(area.clone(), serde_json::to_value(&ev).unwrap_or_default());
+                        let took_down = hand_over(&live, &area, seq, serde_json::to_value(&ev).unwrap_or_default());
                         crate::live::push(&live, &area, &ev.en, &ev.en_segments, &ev.segments, ev.at);
+                        // (the translation first, then its black box down: an overlay drawing between the two draws
+                        // the translation over the box, never the English bare)
                         sink.emit("translation", serde_json::to_value(&ev).unwrap_or_default());
+                        if took_down {
+                            sink.emit("cover", serde_json::json!({ "area": area, "cover": null }));
+                        }
                     }
                 }
                 Act::Hide { area } => {
@@ -867,6 +908,113 @@ fn present_loop(sink: Arc<dyn Sink>, rx: mpsc::Receiver<PMsg>, live: Arc<Live>) 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::*;
+
+    struct Record(Mutex<Vec<(String, serde_json::Value)>>);
+    impl crate::Sink for Record {
+        fn emit(&self, event: &str, payload: serde_json::Value) {
+            self.0.lock().unwrap().push((event.to_string(), payload));
+        }
+    }
+
+    fn line(area: &str, text: &str) -> TranslationEvent {
+        TranslationEvent {
+            area: area.into(),
+            en: text.into(),
+            en_segments: vec![(text.into(), None)],
+            segments: vec![(text.into(), None)],
+            stats: String::new(),
+            error: None,
+            line_h: 0.03,
+            text_box: Some([0.3, 0.88, 0.4, 0.03]),
+            game_box: None,
+            cached: true,
+            at: 0,
+            slots: Vec::new(),
+            slot_run: 0,
+        }
+    }
+
+    #[test]
+    fn the_box_grows_with_the_english_never_smaller() {
+        let cover = serde_json::json!({ "seq": 7, "text_box": [0.3, 0.88, 0.4, 0.03], "game_box": null, "line_h": 0.03, "at": 5 });
+        // inside it, or a pixel out: as it is
+        assert_eq!(cover_grown(&cover, [0.32, 0.881, 0.3, 0.028]), None);
+        assert_eq!(cover_grown(&cover, [0.299, 0.88, 0.401, 0.03]), None);
+        // a word more at the right, and a line under it: both, the rest kept
+        let v = cover_grown(&cover, [0.25, 0.88, 0.3, 0.06]).unwrap();
+        let tb: Vec<f64> = serde_json::from_value(v["text_box"].clone()).unwrap();
+        let want = [0.25, 0.88, 0.45, 0.06];
+        assert!(tb.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{tb:?}");
+        assert_eq!((v["seq"].as_u64(), v["at"].as_u64(), v["line_h"].as_f64()), (Some(7), Some(5), Some(0.03)));
+        assert_eq!(union_box([0.1, 0.1, 0.1, 0.1], [0.15, 0.05, 0.1, 0.1]).map(|v| (v * 100.0).round()), [10.0, 5.0, 15.0, 15.0]);
+        assert_eq!(words_box(&[Word { text: "Hey".into(), rect: (10, 20, 30, 12), line: 0 }, Word { text: "you".into(), rect: (50, 18, 30, 12), line: 0 }]), Some((10, 18, 70, 14)));
+        assert_eq!(words_box(&[]), None);
+    }
+
+    #[test]
+    fn the_translation_is_stored_before_its_box_goes() {
+        let live = Live::default();
+        // (a box over text not sent yet stays; one over this line or one before goes)
+        live.covers.lock().unwrap().insert("subtitles".into(), serde_json::json!({ "seq": 0 }));
+        assert!(!hand_over(&live, "subtitles", 3, serde_json::json!({ "en": "a" })));
+        assert!(live.covers.lock().unwrap().contains_key("subtitles"));
+        live.covers.lock().unwrap().insert("subtitles".into(), serde_json::json!({ "seq": 4 }));
+        assert!(!hand_over(&live, "subtitles", 3, serde_json::json!({ "en": "a" })), "a later line's box");
+        assert!(hand_over(&live, "subtitles", 4, serde_json::json!({ "en": "b" })));
+        assert!(live.covers.lock().unwrap().is_empty());
+        assert_eq!(live.shown.lock().unwrap()["subtitles"]["en"], "b");
+    }
+
+    #[test]
+    fn a_page_never_sees_neither_the_box_nor_the_translation() {
+        // the presenter showing lines one after another, each with its black box up first; a page reading the
+        // state all the while (as overlay_state does): the box or the translation, every time
+        let live = Arc::new(Live::default());
+        let sink = Arc::new(Record(Mutex::new(Vec::new())));
+        let (tx, rx) = mpsc::channel();
+        {
+            let (sink, live): (Arc<dyn crate::Sink>, _) = (sink.clone(), live.clone());
+            std::thread::spawn(move || present_loop(sink, rx, live));
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (live, stop) = (live.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut neither = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let (shown, covers) = {
+                        let shown = live.shown.lock().unwrap();
+                        (shown.clone(), live.covers.lock().unwrap().clone())
+                    };
+                    if !shown.contains_key("subtitles") && !covers.contains_key("subtitles") {
+                        neither += 1;
+                    }
+                }
+                neither
+            })
+        };
+        let t0 = Instant::now();
+        for seq in 1..=30u64 {
+            live.covers.lock().unwrap().insert("subtitles".into(), serde_json::json!({ "seq": seq }));
+            tx.send(PMsg::Ready { seq, en_start: t0, ev: line("subtitles", &format!("line {seq}")), now: true, keep: false }).unwrap();
+            let until = Instant::now() + Duration::from_secs(2);
+            while live.covers.lock().unwrap().contains_key("subtitles") && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(reader.join().unwrap(), 0);
+        assert_eq!(live.shown.lock().unwrap()["subtitles"]["en"], "line 30");
+        // and the overlays told in that order: each translation, then its box down
+        let evs = sink.0.lock().unwrap();
+        let order: Vec<&str> = evs.iter().filter(|(_, p)| p["area"] == "subtitles").map(|(e, _)| e.as_str()).collect();
+        assert!(order.len() >= 2 && order.chunks(2).all(|c| c == ["translation", "cover"]), "{order:?}");
     }
 }
 
@@ -2477,18 +2625,31 @@ impl Reader {
                                 parts.len() > 1 && parts.iter().all(|(p, _)| knows(p))
                             })
                         };
-                        if tell && !same_text(&text, &lines_now, &st.current, &st.current_lines) && (!c.cover_look() || at_hand()) {
+                        // (a line the memory doesn't know, while a box is up for the line before: the box stays, over
+                        // the new English too, empty until its translation comes — the English showed bare meanwhile.
+                        // Not where only reviewed lines go: nothing may ever come to fill it)
+                        let box_up = || {
+                            if reviewed_only {
+                                return false;
+                            }
+                            // (one lock at a time: the presenter takes the shown lines', then the covers')
+                            let covered = ctx.live.covers.lock().unwrap().contains_key(&area.id);
+                            covered || ctx.live.shown.lock().unwrap().get(&area.id).is_some_and(|e| e["segments"].as_array().is_some_and(|s| !s.is_empty()))
+                        };
+                        if tell && !same_text(&text, &lines_now, &st.current, &st.current_lines) && (!c.cover_look() || at_hand() || box_up()) {
                             if let Some((cr, b)) = crop.as_ref().zip(ocr::text_with_icons_block(crop.as_ref(), &words)) {
                                 let (cx0, cy0) = ((area.x.clamp(0.0, 1.0) * fw as f64) as u32, (area.y.clamp(0.0, 1.0) * fh as f64) as u32);
                                 let to_frame = |(x, y, w, h): (u32, u32, u32, u32)| {
                                     let (fw, fh) = (fw as f64, fh as f64);
                                     [(cx0 + x) as f64 / fw, (cy0 + y) as f64 / fh, w as f64 / fw, h as f64 / fh]
                                 };
-                                let mut hs: Vec<u32> = words.iter().map(|w| w.rect.3).collect();
-                                hs.sort_unstable();
-                                let mh = hs.get(hs.len() / 2).copied().unwrap_or(20);
-                                let game_box = if fx.cover_min { ocr::box_around(cr, b, mh).map(to_frame) } else { None };
-                                let v = serde_json::json!({ "seq": 0, "text_box": to_frame(b), "game_box": game_box, "line_h": mh as f64 / fh as f64 });
+                                let raw = median_height(&words, fh);
+                                let game_box = if fx.cover_min { ocr::box_around(cr, b, ((raw * fh as f64).round() as u32).max(1)).map(to_frame) } else { None };
+                                // (at the size its translation will have: the locked one, not this reading's own height — the box
+                                // changed size when the translation came)
+                                let line_h = sizes.current(&area.id).or_else(|| text_height(&words, fh, 3)).unwrap_or(raw);
+                                // (`at`: the line's start, as its translation will have it — the same line's box, for the pages)
+                                let v = serde_json::json!({ "seq": 0, "text_box": to_frame(b), "game_box": game_box, "line_h": line_h, "at": unix_ms(now) });
                                 set_cover(&*ctx.sink, &ctx.live, &area.id, Some(v));
                             }
                         }
@@ -2496,6 +2657,26 @@ impl Reader {
                         st.candidate_lines = lines_now.clone();
                         st.candidate_since = Some(now);
                         is_new = true;
+                    }
+                    // (the English grown since its box went up — a word missed in the first readings, a line come under
+                    // it: the box grows with it, never smaller, for as long as the line is up; also once its translation
+                    // is up, the box it was sent with)
+                    if !is_new && c.cover_look() && c.fx(&area.id).cover_early && area.placement != "under_text" {
+                        if let Some(b) = words_box(&words) {
+                            let (cx0, cy0) = ((area.x.clamp(0.0, 1.0) * fw as f64) as u32, (area.y.clamp(0.0, 1.0) * fh as f64) as u32);
+                            let block = [(cx0 + b.0) as f64 / fw as f64, (cy0 + b.1) as f64 / fh as f64, b.2 as f64 / fw as f64, b.3 as f64 / fh as f64];
+                            let up = ctx.live.covers.lock().unwrap().get(&area.id).cloned();
+                            let base = up.or_else(|| {
+                                // (the line's translation up, its cover down: the box it was sent with)
+                                let on = st.current_seq != 0 && !st.current_ended && same_text(&st.candidate, &st.candidate_lines, &st.current, &st.current_lines);
+                                let (tb, gb) = st.line_boxes.filter(|_| on)?;
+                                let line_h = sizes.current(&area.id)?;
+                                Some(serde_json::json!({ "seq": st.current_seq, "text_box": tb?, "game_box": gb, "line_h": line_h, "at": unix_ms(st.current_start?) }))
+                            });
+                            if let Some(v) = base.and_then(|v| cover_grown(&v, block)) {
+                                set_cover(&*ctx.sink, &ctx.live, &area.id, Some(v));
+                            }
+                        }
                     }
                     // A line the translation memory already knows needn't wait to settle: show it on
                     // first sight. Other lines wait `stable_ms` so a half-faded frame isn't translated.
