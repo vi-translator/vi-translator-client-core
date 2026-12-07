@@ -385,10 +385,19 @@ impl SizeLock {
         s.given.or(stored).unwrap_or(0.0)
     }
 
-    /// The size this kind of text has now, no line measured: the one given so far this session, else the
-    /// one kept from before (a black box drawn before its line is sent: the size its translation gets).
-    fn current(&self, kind: &str) -> Option<f64> {
-        self.now.get(kind).and_then(|s| s.given).or_else(|| self.locked.get(kind).copied())
+    /// The size this kind of text has now, the reading `measured` (as for `size_read`) not counted: the one given
+    /// so far this session, else as its first line would have it (a black box drawn before its line is sent: the
+    /// size its translation gets).
+    fn current(&self, kind: &str, measured: Option<f64>) -> Option<f64> {
+        if let Some(v) = self.now.get(kind).and_then(|s| s.given) {
+            return Some(v);
+        }
+        let stored = self.locked.get(kind).copied();
+        match (stored, measured.filter(|v| Self::plausible(*v))) {
+            (Some(v), Some(m)) if (m / v - 1.0).abs() >= SIZE_RELOCK => Some(m),
+            (Some(v), _) => Some(v),
+            (None, m) => m,
+        }
     }
 
     /// This kind of text is `measured` tall now, locked at once: GTA VI's settings show "This is a subtitle." at
@@ -2647,7 +2656,7 @@ impl Reader {
                                 let game_box = if fx.cover_min { ocr::box_around(cr, b, ((raw * fh as f64).round() as u32).max(1)).map(to_frame) } else { None };
                                 // (at the size its translation will have: the locked one, not this reading's own height — the box
                                 // changed size when the translation came)
-                                let line_h = sizes.current(&area.id).or_else(|| text_height(&words, fh, 3)).unwrap_or(raw);
+                                let line_h = sizes.current(&area.id, text_height(&words, fh, 3).filter(|_| sure)).unwrap_or(raw);
                                 // (`at`: the line's start, as its translation will have it — the same line's box, for the pages)
                                 let v = serde_json::json!({ "seq": 0, "text_box": to_frame(b), "game_box": game_box, "line_h": line_h, "at": unix_ms(now) });
                                 set_cover(&*ctx.sink, &ctx.live, &area.id, Some(v));
@@ -2670,7 +2679,7 @@ impl Reader {
                                 // (the line's translation up, its cover down: the box it was sent with)
                                 let on = st.current_seq != 0 && !st.current_ended && same_text(&st.candidate, &st.candidate_lines, &st.current, &st.current_lines);
                                 let (tb, gb) = st.line_boxes.filter(|_| on)?;
-                                let line_h = sizes.current(&area.id)?;
+                                let line_h = sizes.current(&area.id, None)?;
                                 Some(serde_json::json!({ "seq": st.current_seq, "text_box": tb?, "game_box": gb, "line_h": line_h, "at": unix_ms(st.current_start?) }))
                             });
                             if let Some(v) = base.and_then(|v| cover_grown(&v, block)) {
@@ -3812,11 +3821,12 @@ mod size_lock_tests {
         assert!(!l.at_resolution(1920, 1080));
         assert!(!l.at_resolution(1918, 1080) && !l.at_resolution(1920, 1078) && !l.at_resolution(1922, 1082));
         assert_eq!(l.size("subtitles", 0.05), 0.03);
-        assert_eq!(l.current("subtitles"), Some(0.03));
+        assert_eq!(l.current("subtitles", Some(0.05)), Some(0.03));
         // another one: measured again on the next lines
         assert!(l.at_resolution(1280, 720));
         assert!(l.locked.is_empty());
-        assert_eq!(l.current("subtitles"), None);
+        assert_eq!(l.current("subtitles", None), None);
+        assert_eq!(l.current("subtitles", Some(0.04)), Some(0.04));
         assert_eq!(measured(&mut l, "subtitles", 0.04), 0.04);
         // no picture size (no frame yet): nothing changes
         assert!(!l.at_resolution(0, 0));
@@ -3900,7 +3910,9 @@ mod size_lock_tests {
         // line has its own size, not the kept one and then a jump five lines later)
         let mut l: SizeLock = serde_json::from_str(r#"{"locked":{"subtitles":0.0296},"res":[1920,1080]}"#).unwrap();
         assert!(!l.at_resolution(1920, 1080));
-        assert_eq!(l.current("subtitles"), Some(0.0296), "before any line: the kept size");
+        assert_eq!(l.current("subtitles", None), Some(0.0296), "before any line: the kept size");
+        assert_eq!(l.current("subtitles", Some(0.0285)), Some(0.0296), "a line near it: the kept size");
+        assert_eq!(l.current("subtitles", Some(0.0231)), Some(0.0231), "a line clearly off it: its own");
         let got: Vec<f64> = [0.0231, 0.0233, 0.0231, 0.0240, 0.0231, 0.0231].iter().map(|&v| l.size("subtitles", v)).collect();
         assert!(got.iter().all(|&v| v == 0.0231), "{got:?}");
         assert_eq!(l.locked.get("subtitles"), Some(&0.0231));
