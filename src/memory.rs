@@ -319,14 +319,48 @@ const CONFUSED: f64 = 0.25;
 /// `similarity` as the OCR misreads: "rn" read for "m" is no difference, and a confusable letter
 /// (`confusable`) a small one. Short lines can then take a near match at 88 %.
 pub(crate) fn ocr_similarity(a: &str, b: &str) -> f64 {
+    ocr_similarity_from(a, b, 0.0).unwrap_or(0.0)
+}
+
+/// `ocr_similarity` when it is `need` at least (None below): lines that can't be that alike are
+/// told quickly — by their letters counted (each letter more in one than in the other is a change at
+/// least), and by the comparison stopped once every way through it has gone past what `need` allows.
+fn ocr_similarity_from(a: &str, b: &str, need: f64) -> Option<f64> {
     let norm = |t: &str| t.replace("rn", "m");
     let (a, b): (Vec<char>, Vec<char>) = (norm(a).chars().collect(), norm(b).chars().collect());
     if a.is_empty() || b.is_empty() {
-        return 0.0;
+        return None;
+    }
+    let longer = a.len().max(b.len()) as f64;
+    let allowed = (1.0 - need) * longer + 1e-9;
+    if need > 0.0 {
+        // (letters counted, the ones the OCR mixes up as one)
+        let slot = |c: char| match c {
+            'a'..='z' => c as usize - 'a' as usize,
+            '0' => 'o' as usize - 'a' as usize,
+            '1' => 'l' as usize - 'a' as usize,
+            '5' => 's' as usize - 'a' as usize,
+            '2'..='9' => 26 + c as usize - '2' as usize,
+            _ => 34,
+        };
+        let fold = |c: char| if c == 'i' { 'l' } else { c };
+        let mut h = [0i32; 35];
+        for &c in &a {
+            h[slot(fold(c))] += 1;
+        }
+        for &c in &b {
+            h[slot(fold(c))] -= 1;
+        }
+        let (more, less): (i32, i32) = h.iter().fold((0, 0), |(p, n), &d| if d > 0 { (p + d, n) } else { (p, n - d) });
+        if more.max(less) as f64 > allowed {
+            return None;
+        }
     }
     let mut prev: Vec<f64> = (0..=b.len()).map(|j| j as f64).collect();
+    let mut cur = vec![0.0; b.len() + 1];
     for i in 1..=a.len() {
-        let mut cur = vec![i as f64; b.len() + 1];
+        cur[0] = i as f64;
+        let mut low = cur[0];
         for j in 1..=b.len() {
             let sub = if a[i - 1] == b[j - 1] {
                 0.0
@@ -336,14 +370,30 @@ pub(crate) fn ocr_similarity(a: &str, b: &str) -> f64 {
                 1.0
             };
             cur[j] = (prev[j] + 1.0).min(cur[j - 1] + 1.0).min(prev[j - 1] + sub);
+            low = low.min(cur[j]);
         }
-        prev = cur;
+        if low > allowed {
+            return None;
+        }
+        std::mem::swap(&mut prev, &mut cur);
     }
-    1.0 - prev[b.len()] / a.len().max(b.len()) as f64
+    let s = 1.0 - prev[b.len()] / longer;
+    (s >= need).then_some(s)
 }
 
 /// The fewest letters a line found by a near match (or a prefix, or as the line expected next) has.
 pub(crate) const MIN_NEAR: usize = 4;
+
+/// A word in more lines than this ("the", "you") finds too many to compare: a line's words this common
+/// are left out of the search when it has rarer ones.
+const COMMON_WORD: usize = 4000;
+
+/// The word lists (rarest first, `known` sorted so) a line's near matches are looked for in: its
+/// RARE_WORDS rarest, those in fewer than COMMON_WORD lines; the rarest alone when all are common.
+fn rare_lists<'a>(known: &[&'a Vec<String>]) -> Vec<&'a Vec<String>> {
+    let rare: Vec<&Vec<String>> = known.iter().take(RARE_WORDS).filter(|k| k.len() <= COMMON_WORD).copied().collect();
+    if rare.is_empty() { known.iter().take(1).copied().collect() } else { rare }
+}
 
 /// How many letters of junk may be read at each end of a line (an icon or a HUD word read as letters).
 const JUNK: usize = 10;
@@ -363,7 +413,7 @@ fn line_score(key: &str, line: &str, variants: &[String]) -> Option<f64> {
     if r.len() >= 2 && letters >= 10 && c.len() >= r.len() && c[..r.len() - 1] == r[..r.len() - 1] && c[r.len() - 1].starts_with(r[r.len() - 1]) {
         return Some(1.0);
     }
-    Some(variants.iter().map(|v| ocr_similarity(&bare(v), &lb)).fold(0.0, f64::max))
+    Some(variants.iter().filter_map(|v| ocr_similarity_from(&bare(v), &lb, 0.7)).fold(0.0, f64::max))
 }
 
 /// Segments -> template (icons -> {n}, coloured runs -> <cK>…</cK>).
@@ -576,7 +626,7 @@ impl Memory {
             kl <= len + len * 0.15 + 2.0 && kl >= shortest - shortest * 0.15 - 2.0 && k.matches('{').count() == icons
         };
         let mut shared: HashMap<&str, usize> = HashMap::new();
-        for keys in known.iter().take(RARE_WORDS) {
+        for keys in rare_lists(&known) {
             for k in keys.iter() {
                 if let Some(n) = shared.get_mut(k.as_str()) {
                     *n += 1;
@@ -616,8 +666,7 @@ impl Memory {
                     continue;
                 }
                 let need = if vb.chars().count() >= 12 { 0.86 } else { 0.88 };
-                let v = ocr_similarity(&kb, vb);
-                if v >= need {
+                if let Some(v) = ocr_similarity_from(&kb, vb, need) {
                     s = s.max(if i == 0 { v + 1.0 } else { v });
                 }
             }
@@ -819,13 +868,19 @@ impl Memory {
         words.dedup();
         let mut known: Vec<&Vec<String>> = words.iter().filter_map(|w| self.index.get(w)).collect();
         known.sort_unstable_by_key(|keys| keys.len());
-        let mut cands: Vec<&str> = known.iter().take(RARE_WORDS).flat_map(|keys| keys.iter().map(String::as_str)).collect();
-        cands.sort_unstable();
-        cands.dedup();
+        let mut shared: HashMap<&str, usize> = HashMap::new();
+        for keys in rare_lists(&known) {
+            for k in keys.iter() {
+                *shared.entry(k.as_str()).or_default() += 1;
+            }
+        }
+        let mut cands: Vec<(&str, usize)> = shared.into_iter().collect();
+        cands.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        let cands = cands.into_iter().map(|(k, _)| k);
         let variants = self.junk_trimmed(&key);
         let mut scored: Vec<(f64, &str)> = cands
             .into_iter()
-            .take(NEAR_TRIES * 4)
+            .take(NEAR_TRIES)
             .filter(|k| self.map.get(*k).is_some_and(|e| e.source == "reviewed"))
             .filter_map(|k| Some((line_score(&key, k, &variants)?, k)))
             .collect();
