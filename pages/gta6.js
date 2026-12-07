@@ -1,4 +1,4 @@
-// pages-version: 40
+// pages-version: 41
 // requires-app: 1.0.0
 // Grand Theft Auto VI: the game's own pages the app translates (see src/pagescript.rs for the API).
 // The pages' switch names and descriptions in the app's other interface languages (English and Arabic are with each).
@@ -5521,10 +5521,47 @@ function known(read, names) {
 
 // ---- what kind of page is up (pixels only: `same` runs on every frame)
 
-/** The Back / Exit button's ◎, bottom right: on every page of the menu. */
+/** The Back / Exit button's icon, bottom right: on every page of the menu. The PlayStation's ◎ by its picture, else
+ *  any controller's round button there by its shape (an Xbox shows its Ⓑ, a white disc with a dark B: with the ◎
+ *  alone, on an Xbox only the map — told by its column of icons — was taken for the menu, Brief, Progress and the
+ *  other pages never). */
 function backIcon(f) {
   const s = f.h / 1080;
-  return f.find(pxRect(f, { x: 0.952, y: 0.93, w: 0.04, h: 0.06 }), "circle", { scales: [s * 0.95, s, s * 1.05], step: 1, min: 0.75 });
+  return f.find(pxRect(f, { x: 0.952, y: 0.93, w: 0.04, h: 0.06 }), "circle", { scales: [s * 0.95, s, s * 1.05], step: 1, min: 0.75 })
+    || roundButton(f);
+}
+
+/** A round button icon where the Back / Exit one is, whatever the controller: the rightmost white blob there (the
+ *  word before it, "EXIT", "BACK", is further left), a button's size, about as wide as tall, filled like a disc or a
+ *  ring with a letter or a dot in it, its corners not white (round, not a letter or a square). Its box in pixels, or
+ *  null. */
+const P_GLYPH = { bright: [190, 255], spread: [0, 45] };
+function roundButton(f) {
+  const R = pxRect(f, { x: 0.94, y: 0.925, w: 0.056, h: 0.07 });
+  const min = f.h * 0.016, max = f.h * 0.042;
+  // (cheap first: hardly any white there, as in play, is no button)
+  if (f.pixels(R, Object.assign({ step: 2 }, P_GLYPH)).count < (min * min * 0.3) / 4) return null;
+  const cols = f.profile(R, Object.assign({ axis: "cols" }, P_GLYPH));
+  for (let end = cols.length - 1; end >= 0; end--) {
+    if (!cols[end]) continue;
+    let start = end;
+    while (start > 0 && cols[start - 1]) start--;
+    const blob = f.pixels({ x: R.x + start, y: R.y, w: end - start + 1, h: R.h }, P_GLYPH);
+    if (glyphLike(f, blob, min, max)) return blob.box;
+    end = start;
+  }
+  return null;
+}
+function glyphLike(f, blob, min, max) {
+  const b = blob.box;
+  if (!b || b.w < min || b.h < min || b.w > max || b.h > max) return false;
+  if (Math.abs(b.w - b.h) > 0.3 * Math.max(b.w, b.h)) return false;
+  const fill = blob.count / (b.w * b.h);
+  if (fill < 0.35 || fill > 0.9) return false;
+  // the corners outside a disc: a fifth of the side each way, hardly any white
+  const c = Math.max(1, Math.round(Math.min(b.w, b.h) * 0.2));
+  return [[b.x, b.y], [b.x + b.w - c, b.y], [b.x, b.y + b.h - c], [b.x + b.w - c, b.y + b.h - c]]
+    .every(([x, y]) => f.pixels({ x, y, w: c, h: c }, P_GLYPH).count <= c * c * 0.35);
 }
 
 /** The selected row of a list: a white bar from the left edge (x ≈ 0.017) fading to the right,
