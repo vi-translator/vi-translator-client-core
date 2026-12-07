@@ -1623,6 +1623,32 @@ mod built_in_tests {
     }
 
     #[test]
+    fn a_box_over_a_black_map_is_still_found() {
+        // the map not drawn yet behind the box (black, darker than the box): its see-through right half as dark as
+        // the map, its left edge darker outside than in ("Meet Bret" and "Collect Chemicals for Kyle" were never read)
+        let k = pause_kind("map_index_black.png");
+        assert_eq!(k["kind"], "mapindex", "{k}");
+        let [x0, y0, x1, y1] = box_1080(&k);
+        // (the game's box: x 1029 … 1565, y 415 … 665 at 1080p, its pink line on top)
+        assert!((x0 - 1029.0).abs() <= 6.0 && (x1 - 1565.0).abs() <= 6.0, "{k}");
+        assert!((y0 - 415.0).abs() <= 8.0 && (y1 - 665.0).abs() <= 8.0, "{k}");
+        assert!(k["box"]["line"]["colour"].is_string(), "a mission's pink line: {k}");
+    }
+
+    #[test]
+    fn a_box_keeps_its_name_with_water_behind_it() {
+        // the map's water behind the box's right part at its name's height, the name's picture on its left: no runs
+        // there, the box began under the name ("Earn more money by partnering up" read as "Prepare For Vice City"'s)
+        let k = pause_kind("map_index_name_over_water.png");
+        assert_eq!(k["kind"], "mapindex", "{k}");
+        let [x0, y0, x1, y1] = box_1080(&k);
+        // (the game's box: x 1032 … 1568, y 361 … 704 at 1080p, its pink line on top)
+        assert!((x0 - 1032.0).abs() <= 6.0 && (x1 - 1568.0).abs() <= 6.0, "{k}");
+        assert!((y0 - 361.0).abs() <= 8.0 && (y1 - 704.0).abs() <= 8.0, "{k}");
+        assert!(k["box"]["line"]["colour"].is_string(), "a mission's pink line: {k}");
+    }
+
+    #[test]
     fn a_box_over_the_fog_keeps_its_own_edges() {
         // the map's dark fog right of the box, out to the screen's side: the box's own right edge, not the fog's
         // (it was taken for the box's, a twin twice as wide), and its whole height with fog on both sides
