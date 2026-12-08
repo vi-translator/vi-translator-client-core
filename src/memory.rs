@@ -381,6 +381,16 @@ fn ocr_similarity_from(a: &str, b: &str, need: f64) -> Option<f64> {
     (s >= need).then_some(s)
 }
 
+/// A key without its lone "0" words (GTA VI's "?" as the OCR reads it at times), None when it has none or
+/// is nothing else.
+fn without_lone_zeros(key: &str) -> Option<String> {
+    if !key.split(' ').any(|w| w == "0") {
+        return None;
+    }
+    let k = key.split(' ').filter(|w| *w != "0" && !w.is_empty()).collect::<Vec<_>>().join(" ");
+    (!k.is_empty()).then_some(k)
+}
+
 /// The fewest letters a line found by a near match (or a prefix, or as the line expected next) has.
 pub(crate) const MIN_NEAR: usize = 4;
 
@@ -577,6 +587,13 @@ impl Memory {
     /// A near match is looked for once per text: the answer is kept (`near_cache`) until the
     /// memory changes, as the same subtitle is read again on every pass while it's on screen.
     fn find(&self, key: &str) -> Option<&Entry> {
+        // (a question mark read as "0" — "Am I shot?" as "am i shot 0", "You okay? Did you…" as "you okay 0 did
+        // you…" — the key without it, as the mark would have been: 205 of the PC's translator's 5,296 lines)
+        if !self.map.contains_key(key) {
+            if let Some(e) = without_lone_zeros(key).and_then(|k| self.find(&k)) {
+                return Some(e);
+            }
+        }
         if let Some(e) = self.map.get(key) {
             if trusted(&e.source) {
                 return Some(e);
@@ -725,6 +742,14 @@ impl Memory {
         }
         let e = self.find(&key)?;
         let ar = self.arabic_of(e);
+        // (the "?" read as "0" isn't a number of the line's)
+        let bare;
+        let line = if without_lone_zeros(&key).is_some() {
+            bare = line.split_whitespace().filter(|w| w.trim_matches(|c: char| !c.is_alphanumeric()) != "0").collect::<Vec<_>>().join(" ");
+            bare.as_str()
+        } else {
+            line
+        };
         let ar = if e.en == key { ar.to_string() } else { renumbered(ar, line)? };
         Some((fill(&ar, icons, phrases), e.source.clone(), e.en.clone()))
     }
@@ -901,6 +926,7 @@ impl Memory {
     ///    Randy to"): the line, as it fades in or is cut at a panel's edge.
     pub fn pieces(&self, line: &str) -> Option<Vec<String>> {
         let key = key_of(line);
+        let key = without_lone_zeros(&key).unwrap_or(key);
         let w: Vec<&str> = key.split(' ').filter(|w| !w.is_empty()).collect();
         if w.len() < 3 {
             return None;
@@ -913,6 +939,25 @@ impl Memory {
         // (words that turn a line around: never left out)
         const KEEP: [&str; 14] = ["not", "no", "never", "don't", "dont", "can't", "cant", "won't", "wont", "didn't", "isn't", "ain't", "nothing", "nobody"];
         let droppable = |ws: &[&str]| ws.iter().all(|x| !KEEP.contains(x));
+        // (a line of its own: two words and eight letters, or one word of four — "Olaf?" — that is a line)
+        let line_of = |ws: &[&str]| -> Option<String> {
+            let k = ws.join(" ");
+            ((ws.len() >= 2 && letters(ws) >= 8 || ws.len() == 1 && letters(ws) >= 4) && self.map.contains_key(&k)).then_some(k)
+        };
+        for i in 1..w.len() {
+            let Some(first) = line_of(&w[..i]) else { continue };
+            for gap in 0..=2usize {
+                if i + gap >= w.len() {
+                    break;
+                }
+                if gap > 0 && crate::speaker::known_name(&w[i..i + gap].join(" ")).is_none() {
+                    continue;
+                }
+                if let Some(second) = line_of(&w[i + gap..]) {
+                    return Some(vec![first, second]);
+                }
+            }
+        }
         for drop in 1..=3usize {
             for a in 0..=drop {
                 let b = drop - a;
@@ -925,20 +970,6 @@ impl Memory {
                 }
                 if let Some(k) = known(core) {
                     return Some(vec![k]);
-                }
-            }
-        }
-        for i in 2..w.len().saturating_sub(1) {
-            let Some(first) = known(&w[..i]) else { continue };
-            for gap in 0..=2usize {
-                if i + gap + 2 > w.len() {
-                    break;
-                }
-                if gap > 0 && crate::speaker::known_name(&w[i..i + gap].join(" ")).is_none() {
-                    continue;
-                }
-                if let Some(second) = known(&w[i + gap..]) {
-                    return Some(vec![first, second]);
                 }
             }
         }
@@ -1680,6 +1711,26 @@ mod tests {
         assert!(p("Don't get in the car now").is_none());
         // too little of the reading left
         assert!(p("Kill him with your bare hands").is_none());
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn a_question_mark_read_as_0_finds_its_line() {
+        let path = tmp().with_extension("zeros");
+        let _ = std::fs::remove_dir_all(&path);
+        let mut m = Memory::load(path.clone(), "ar");
+        m.put("Aww shit, really? You okay? Did you get the stuff?", &vec![("[a]".into(), None)], "reviewed");
+        m.put("Am I shot?", &vec![("[b]".into(), None)], "reviewed");
+        m.put("Olaf?", &vec![("[c]".into(), None)], "reviewed");
+        m.put("I went to school with Olaf.", &vec![("[d]".into(), None)], "reviewed");
+        m.put("Take 20 shots", &vec![("خذ 20 لقطة".into(), None)], "reviewed");
+        let t = |m: &Memory, l: &str| m.get(l, &[], &[]).map(|(s, _)| text(&s));
+        assert_eq!(t(&m, "Aww shit, really 0 You okay 0 Did you get the stuff 0").as_deref(), Some("[a]"));
+        assert_eq!(t(&m, "Am I shot 0").as_deref(), Some("[b]"));
+        // two lines read as one, the first's "?" as 0
+        assert_eq!(m.pieces("Olaf 0 I went to school With Olaf").unwrap(), vec!["olaf".to_string(), "i went to school with olaf".to_string()]);
+        // a real number stays one
+        assert_eq!(t(&m, "Take 20 shots").as_deref(), Some("خذ 20 لقطة"));
         let _ = std::fs::remove_dir_all(&path);
     }
 }
