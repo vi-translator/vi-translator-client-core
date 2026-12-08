@@ -890,6 +890,84 @@ impl Memory {
         (best >= 0.75 && best - second >= 0.08).then(|| k.to_string())
     }
 
+    /// The remembered lines a reading the memory doesn't know is made of (their keys, in order), when it
+    /// is one of them read with more around it or cut short — what sent such readings to the translator:
+    ///  - a word or more read at its start or end, a third of its letters at most, the line three words at
+    ///    least: a heading ("Unknown location steal an Ascot Paragon …"), a label ("… complete the job SELL
+    ///    VALUE"), a word of the next panel; never a "not" or "don't" left out (the line would say the opposite);
+    ///  - two lines read as one, a speaker's name between them or not ("with the APB they got out on us
+    ///    ANDREA I hear sirens, I'm out of here"): both;
+    ///  - the start of one line only, four words and half of its words at least ("Deliver the vehicle to
+    ///    Randy to"): the line, as it fades in or is cut at a panel's edge.
+    pub fn pieces(&self, line: &str) -> Option<Vec<String>> {
+        let key = key_of(line);
+        let w: Vec<&str> = key.split(' ').filter(|w| !w.is_empty()).collect();
+        if w.len() < 3 {
+            return None;
+        }
+        let letters = |ws: &[&str]| ws.iter().map(|x| x.chars().count()).sum::<usize>();
+        let known = |ws: &[&str]| -> Option<String> {
+            let k = ws.join(" ");
+            (ws.len() >= 2 && letters(ws) >= 8 && self.map.contains_key(&k)).then_some(k)
+        };
+        // (words that turn a line around: never left out)
+        const KEEP: [&str; 14] = ["not", "no", "never", "don't", "dont", "can't", "cant", "won't", "wont", "didn't", "isn't", "ain't", "nothing", "nobody"];
+        let droppable = |ws: &[&str]| ws.iter().all(|x| !KEEP.contains(x));
+        for drop in 1..=3usize {
+            for a in 0..=drop {
+                let b = drop - a;
+                if a + b + 3 > w.len() {
+                    continue;
+                }
+                let core = &w[a..w.len() - b];
+                if letters(core) * 3 < letters(&w) * 2 || !droppable(&w[..a]) || !droppable(&w[w.len() - b..]) {
+                    continue;
+                }
+                if let Some(k) = known(core) {
+                    return Some(vec![k]);
+                }
+            }
+        }
+        for i in 2..w.len().saturating_sub(1) {
+            let Some(first) = known(&w[..i]) else { continue };
+            for gap in 0..=2usize {
+                if i + gap + 2 > w.len() {
+                    break;
+                }
+                if gap > 0 && crate::speaker::known_name(&w[i..i + gap].join(" ")).is_none() {
+                    continue;
+                }
+                if let Some(second) = known(&w[i + gap..]) {
+                    return Some(vec![first, second]);
+                }
+            }
+        }
+        self.only_start(&w).map(|k| vec![k])
+    }
+
+    /// The one remembered line `w` is the start of (the last word may be cut), four words and half of the
+    /// line's words at the least; None when it starts more than one.
+    fn only_start(&self, w: &[&str]) -> Option<String> {
+        if w.len() < 4 {
+            return None;
+        }
+        let (part, head) = w.split_last()?;
+        let rarest = head.iter().filter_map(|x| self.index.get(&fold(x))).min_by_key(|keys| keys.len())?;
+        let head = head.join(" ");
+        let mut found: Option<&str> = None;
+        for k in rarest {
+            let Some(rest) = k.strip_prefix(head.as_str()).and_then(|r| r.strip_prefix(' ')) else { continue };
+            if !rest.split(' ').next().is_some_and(|n| n.starts_with(part)) || k.split(' ').count() > w.len() * 2 {
+                continue;
+            }
+            match found {
+                Some(f) if f != k => return None,
+                _ => found = Some(k),
+            }
+        }
+        found.map(str::to_string)
+    }
+
     /// A remembered line that starts with `start`, a line the game cut off ("Me again. Can't wait
     /// to ge..."): its whole English key, its Arabic (filled with no icons) and its source, the most trusted
     /// first, then the shortest. The last word may be cut too ("ge" of "get"). Lines with at least
@@ -1569,6 +1647,39 @@ mod tests {
         assert_eq!((en.as_str(), ar.as_str()), ("me again can't wait to get out of here", "أنا مجددًا. لا أطيق صبرًا للخروج من هنا."));
         // (too short a start to tell)
         assert!(m.starting_with("Me ag...").is_none());
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn a_reading_with_more_around_its_line_or_cut_short_finds_it() {
+        let path = tmp().with_extension("pieces");
+        let _ = std::fs::remove_dir_all(&path);
+        let mut m = Memory::load(path.clone(), "ar");
+        let put = |m: &mut Memory, en: &str| m.put(en, &vec![(format!("[{en}]"), None)], "reviewed");
+        for l in [
+            "Steal an Ascot Paragon and sell it to Randy at Leonida Auto World.",
+            "Deliver the vehicle to Randy to complete the job.",
+            "Deliver the vehicle to Randy to collect.",
+            "With the APB they got out on us...",
+            "I hear sirens, I'm out of here.",
+            "Kill him.",
+            "Get in the car now",
+        ] {
+            put(&mut m, l);
+        }
+        let p = |l: &str| m.pieces(l).map(|v| v.join(" | "));
+        // a heading in front, a label after
+        assert_eq!(p("UNKNOWN LOCATION Steal an Ascot Paragon and sell it to Randy at Leonida Auto World").unwrap(), "steal an ascot paragon and sell it to randy at leonida auto world");
+        assert_eq!(p("Deliver the vehicle to Randy to complete the job. SELL VALUE").unwrap(), "deliver the vehicle to randy to complete the job");
+        // two lines read as one, the second speaker's name between them
+        assert_eq!(p("With the APB they got out on us... ANDREA: I hear sirens, I'm out of here.").unwrap(), "with the apb they got out on us | i hear sirens i'm out of here");
+        // cut short: the one line it starts; none when it starts two
+        assert_eq!(p("Deliver the vehicle to Randy to comp").unwrap(), "deliver the vehicle to randy to complete the job");
+        assert!(p("Deliver the vehicle to Randy to").is_none());
+        // never a "not" or a "don't" left out
+        assert!(p("Don't get in the car now").is_none());
+        // too little of the reading left
+        assert!(p("Kill him with your bare hands").is_none());
         let _ = std::fs::remove_dir_all(&path);
     }
 }

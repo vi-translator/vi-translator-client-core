@@ -3949,7 +3949,7 @@ fn translate_spoken(
         let named = speaker::split(&clean, phrases).is_some() || speaker::plain_name(&clean).is_some();
         return (result.map(|segs| speaker::with_cues(&cues, &shown, named, segs)), hit);
     }
-    let named = speaker::split(en, phrases).or_else(|| plain_speaker(memory, c, en));
+    let named = speaker::split(en, phrases).or_else(|| plain_speaker(memory, c, en)).or_else(|| colonless_speaker(memory, c, en));
     let (line, phrases) = match &named {
         Some((name, _, rest)) => (*rest, speaker::phrases_without(phrases, name)),
         None => (en, phrases.to_vec()),
@@ -4017,6 +4017,49 @@ fn plain_speaker<'a>(memory: &Arc<Mutex<memory::Memory>>, c: &Config, en: &'a st
     Some((name, speaker::PLAIN_NAME_COLOR.to_string(), rest))
 }
 
+/// The memory's lines a reading is made of (`Memory::pieces`) as one translation: two lines one under the
+/// other; the most trusted source of the two, and the first's key (told to the memory when shown).
+fn pieced(memory: &Arc<Mutex<memory::Memory>>, c: &Config, en: &str, icons: &[String], phrases: &[(String, String)]) -> Option<(Segments, String, String)> {
+    let m = memory.lock().unwrap();
+    if m.lang() != c.target_lang {
+        return None;
+    }
+    let keys = m.pieces(en)?;
+    let mut segs: Segments = Vec::new();
+    let (mut src, mut first) = (String::new(), String::new());
+    for (i, k) in keys.iter().enumerate() {
+        // (the frame's icons and colours to the line that has them: one line, both; two, the first's)
+        let (icons, phrases): (&[String], &[(String, String)]) = if i == 0 { (icons, phrases) } else { (&[], &[]) };
+        let (s, source, key) = m.lookup(k, icons, phrases)?;
+        if i > 0 {
+            segs.push(("\n".into(), None));
+        } else {
+            (src, first) = (source, key);
+        }
+        segs.extend(s);
+    }
+    Some((segs, src, first))
+}
+
+/// A speaker's name in front read without its colon ("Jason it's not even just the cops…"): one of the game's
+/// people, one or two words, exactly, and a rest the memory knows, the whole line being none it knows.
+/// (name, its colour, the rest).
+fn colonless_speaker<'a>(memory: &Arc<Mutex<memory::Memory>>, c: &Config, en: &'a str) -> Option<(String, String, &'a str)> {
+    let m = memory.lock().unwrap();
+    if m.lang() != c.target_lang || m.knows(en) {
+        return None;
+    }
+    let mut ends = en.char_indices().filter(|(_, ch)| ch.is_whitespace()).map(|(i, _)| i);
+    for _ in 0..2 {
+        let at = ends.next()?;
+        let (name, rest) = (en[..at].trim(), en[at..].trim_start());
+        if speaker::is_known(name) && rest.split_whitespace().count() >= 2 && (m.knows(rest) || m.pieces(rest).is_some()) {
+            return Some((speaker::known_name(name).unwrap_or_else(|| name.to_string()), speaker::PLAIN_NAME_COLOR.to_string(), rest));
+        }
+    }
+    None
+}
+
 /// A reviewed translation of a name alone ("Dobbs" -> "دوبس") from the downloaded translations.
 fn reviewed_name(memory: &Arc<Mutex<memory::Memory>>, c: &Config, name: &str) -> Option<String> {
     let m = memory.lock().unwrap();
@@ -4050,6 +4093,13 @@ fn translate_line(
     if remembered.as_ref().is_some_and(|(_, src, _)| src != "reviewed" && src != "phrasebook") {
         if phrasebook::find(&c.game(), &c.target_lang, en, icons).is_some() {
             remembered = None; // the translator below answers from the phrasebook, and memory is updated
+        }
+    }
+    // (a reading the memory doesn't know that is lines of its read with more around them, two lines read as
+    // one, or a line cut short: those lines, not the translator's take on the whole — see Memory::pieces)
+    if remembered.is_none() {
+        if let Some(found) = pieced(memory, c, en, icons, phrases) {
+            remembered = Some(found);
         }
     }
     let hit = remembered.is_some();
