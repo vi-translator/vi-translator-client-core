@@ -1,4 +1,4 @@
-// Made by tools/legacy-tv-page/build.mjs from web/tv.html and web/common.js (sha256 d0eca4fe62497a05d6b23ce2eaca21caf292a91a33444d47f2da4b2936927cd9): don't edit by hand
+// Made by tools/legacy-tv-page/build.mjs from web/tv.html and web/common.js (sha256 1cc66a94873afaaaed09b12ea612e7a4bd584878b19e84a32efb1e0657a51e7e): don't edit by hand
 var _excluded = ["tail"];
 function _callSpread(a, e, l) { return a.apply(e, l); }
 function _toConsumableArray(r) { var a = _iterableToArray(r); return a === r ? _arrayLikeToArray(r) : a || _unsupportedIterableToArray(r) || _nonIterableSpread(); }
@@ -251,6 +251,9 @@ window.AS = function () {
     }[al.v];
   }
   var MATCH_FACTOR = 1.2;
+  var MATCH_FACTOR_OF = {
+    instructions: 0.96 / 0.92
+  };
   var lastText = {};
   function renderBox(box, segments, style, k, fontScale, placement, area, fontPx, o) {
     o = o || {};
@@ -364,11 +367,27 @@ window.AS = function () {
         borderRadius: "0",
         boxShadow: "0 0 ".concat(8 * k, "px rgba(255, 45, 149, 0.35), 0 0 ").concat(14 * k, "px rgba(47, 214, 255, 0.18)")
       });
-      if (bgMode === "none") Object.assign(box.style, {
-        background: "rgba(10, 6, 20, 0.5)",
-        padding: "".concat(5 * k, "px ").concat(12 * k, "px")
-      });
+      if (bgMode === "none") {
+        var s = inkBelowMiddle(plain, box);
+        var p = Math.max(5 * k, Math.abs(s));
+        Object.assign(box.style, {
+          background: "rgba(10, 6, 20, 0.5)",
+          padding: "".concat(p - s, "px ").concat(12 * k, "px ").concat(p + s, "px")
+        });
+      }
     }
+  }
+  var inkCanvas = document.createElement("canvas").getContext("2d");
+  function inkBelowMiddle(text, el) {
+    if (!inkCanvas || !text) return 0;
+    var cs = getComputedStyle(el);
+    inkCanvas.font = "".concat(cs.fontWeight, " ").concat(cs.fontSize, " ").concat(cs.fontFamily);
+    var m = inkCanvas.measureText(text.replace(/\s+/g, " "));
+    if (m.fontBoundingBoxAscent == null || m.actualBoundingBoxAscent == null) return 0;
+    var lineMid = (m.fontBoundingBoxAscent - m.fontBoundingBoxDescent) / 2;
+    var inkMid = (m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2;
+    var fs = parseFloat(cs.fontSize) || 0;
+    return Math.max(-0.3 * fs, Math.min(0.3 * fs, lineMid - inkMid));
   }
   function withEmoji(text, pics) {
     return esc(text).replace(/(?:\{\d+\}\s*)+/g, function (run) {
@@ -2717,7 +2736,7 @@ window.AS = function () {
   }
   function matchedPx(area, lineH, frameH, factor) {
     if (!area || area.match_size === false || !lineH) return 0;
-    return lineH * frameH * (factor || MATCH_FACTOR) * (area.font_scale || 1);
+    return lineH * frameH * (factor || MATCH_FACTOR_OF[area.id] || MATCH_FACTOR) * (area.font_scale || 1);
   }
   var COVER_MATCH = 0.92,
     COVER_LINE = 1.18;

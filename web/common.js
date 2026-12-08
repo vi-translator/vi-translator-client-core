@@ -173,6 +173,10 @@ window.AS = (() => {
   // segments: [[text, color|null], ...]; k: CSS px per style px (style sizes are for a 1080p window).
   // Arabic size relative to the English line height (OCR word height) when matching the game's size.
   const MATCH_FACTOR = 1.2;
+  // GTA VI's instructions: at 1.2 (× their 0.92) Tajawal Bold's letters stood as tall as the English capitals, but with
+  // Arabic's dots and marks above and below the line came out 1.7 times the English's height (34 px against 18 px at
+  // 1080p, "Go to Raul's houseboat"): a size smaller, 0.96 of the English's read height (21 px at 1080p).
+  const MATCH_FACTOR_OF = { instructions: 0.96 / 0.92 };
 
   // fontPx: exact font size in CSS px (from the English line height); otherwise style size × fontScale × k.
   // o: { fadeMs: the translation fades in (when it's new), empty: the box alone, without text (the
@@ -284,8 +288,30 @@ window.AS = (() => {
         borderRadius: "0",
         boxShadow: `0 0 ${8 * k}px rgba(255, 45, 149, 0.35), 0 0 ${14 * k}px rgba(47, 214, 255, 0.18)`,
       });
-      if (bgMode === "none") Object.assign(box.style, { background: "rgba(10, 6, 20, 0.5)", padding: `${5 * k}px ${12 * k}px` });
+      if (bgMode === "none") {
+        // (its letters in the frame's middle: Tajawal's line sits high on its letters — "Go to Raul's houseboat"'s Arabic
+        // had 15 px over it and 8 under — so the space above and below is evened out on the letters drawn)
+        const s = inkBelowMiddle(plain, box);
+        const p = Math.max(5 * k, Math.abs(s));
+        Object.assign(box.style, { background: "rgba(10, 6, 20, 0.5)", padding: `${p - s}px ${12 * k}px ${p + s}px` });
+      }
     }
+  }
+
+  // How far (CSS px) the letters of `text`, drawn in `el`'s font, sit below the middle of their line: the middle
+  // between their highest and lowest ink against the middle of the font's line (the line height adding as much above
+  // as below). 0 when the browser can't tell (no fontBoundingBox before Chromium 87).
+  const inkCanvas = document.createElement("canvas").getContext("2d");
+  function inkBelowMiddle(text, el) {
+    if (!inkCanvas || !text) return 0;
+    const cs = getComputedStyle(el);
+    inkCanvas.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+    const m = inkCanvas.measureText(text.replace(/\s+/g, " "));
+    if (m.fontBoundingBoxAscent == null || m.actualBoundingBoxAscent == null) return 0;
+    const lineMid = (m.fontBoundingBoxAscent - m.fontBoundingBoxDescent) / 2;
+    const inkMid = (m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2;
+    const fs = parseFloat(cs.fontSize) || 0;
+    return Math.max(-0.3 * fs, Math.min(0.3 * fs, lineMid - inkMid));
   }
 
   // ---- GTA VI's phone in the hand (WhatUp, Snapmatic) -------------------------------------------
@@ -2000,7 +2026,7 @@ window.AS = (() => {
   // height, frameH the frame's height in CSS px. Returns 0 when not matching (use the style size).
   function matchedPx(area, lineH, frameH, factor) {
     if (!area || area.match_size === false || !lineH) return 0;
-    return lineH * frameH * (factor || MATCH_FACTOR) * (area.font_scale || 1);
+    return lineH * frameH * (factor || MATCH_FACTOR_OF[area.id] || MATCH_FACTOR) * (area.font_scale || 1);
   }
   // Over the game's text (the cover look): the Arabic as big as the English it hides, line for line. GTA VI's
   // subtitles at 720p: a line read 25 px tall, 27 px from one line to the next; 0.92 × 1.18 ≈ 1.09 of the read

@@ -443,6 +443,7 @@ impl SizeLock {
     }
 }
 
+#[derive(Clone)]
 struct Job {
     area: String,
     seq: u64,
@@ -464,6 +465,10 @@ struct Job {
     /// What's looked up in the memory for the line (or each part), when not the text read: the line
     /// expected next that a poor reading was taken for (empty: as read)
     look: Vec<String>,
+    /// Shown already from the memory without the game's coloured words: the translator only finds the
+    /// Arabic of the highlighted words and the line is sent again coloured (`PMsg::Recolored`), if it
+    /// is still up. A remembered line is shown at once, not after the translator.
+    recolor: bool,
 }
 
 #[derive(Default)]
@@ -630,6 +635,9 @@ enum PMsg {
     /// `now`: it replaces the area's translation at once (stacked lines: see Presenter::ready_now).
     /// `keep`: its lines keep their places (LineSlots: the translation follows the game's lines).
     Ready { seq: u64, en_start: Instant, ev: TranslationEvent, now: bool, keep: bool },
+    /// The line with this seq again, its highlighted words now coloured (see `Job::recolor`): it
+    /// takes the place of the one waiting or up, nothing else changing (its time, its lines' places).
+    Recolored { seq: u64, ev: TranslationEvent },
     /// The English line with this seq left the screen at `at` (gone, or replaced by the next line).
     Ended { area: String, seq: u64, at: Instant },
     /// A full-screen page took over (or the language changed): hide every area now, and drop the
@@ -863,6 +871,8 @@ fn present_loop(sink: Arc<dyn Sink>, rx: mpsc::Receiver<PMsg>, live: Arc<Live>) 
     let mut p = Presenter { follow: true, ..Presenter::default() };
     let mut events: HashMap<(String, u64), (TranslationEvent, bool)> = HashMap::new();
     let mut keepers: HashMap<String, LineSlots> = HashMap::new();
+    // each area's line up now (its seq and what was sent for it): a recoloured line takes its place
+    let mut up: HashMap<String, (u64, TranslationEvent)> = HashMap::new();
     loop {
         let mut msgs = Vec::new();
         match rx.recv_timeout(Duration::from_millis(40)) {
@@ -880,9 +890,25 @@ fn present_loop(sink: Arc<dyn Sink>, rx: mpsc::Receiver<PMsg>, live: Arc<Live>) 
                         events.insert((ev.area.clone(), seq), (ev, keep));
                     }
                 }
+                PMsg::Recolored { seq, mut ev } => {
+                    let area = ev.area.clone();
+                    if let Some(waiting) = events.get_mut(&(area.clone(), seq)) {
+                        // (not up yet: it goes up coloured)
+                        waiting.0.segments = ev.segments;
+                    } else if let Some((_, shown)) = up.get_mut(&area).filter(|(s, _)| *s == seq) {
+                        // (up: drawn again coloured, its lines where they are)
+                        (ev.slots, ev.slot_run) = (shown.slots.clone(), shown.slot_run);
+                        let v = serde_json::to_value(&ev).unwrap_or_default();
+                        live.shown.lock().unwrap().insert(area.clone(), v.clone());
+                        crate::live::push(&live, &area, &ev.en, &ev.en_segments, &ev.segments, ev.at);
+                        sink.emit("translation", v);
+                        *shown = ev;
+                    }
+                }
                 PMsg::Ended { area, seq, at } => p.ended(&area, seq, at),
                 PMsg::ClearAll { upto } => {
                     events.clear();
+                    up.clear(); // (a colouring right behind it draws nothing)
                     let areas: Vec<String> = live.covers.lock().unwrap().keys().cloned().collect();
                     for a in areas {
                         set_cover(&*sink, &live, &a, None);
@@ -913,6 +939,7 @@ fn present_loop(sink: Arc<dyn Sink>, rx: mpsc::Receiver<PMsg>, live: Arc<Live>) 
                         // (the translation first, then its black box down: an overlay drawing between the two draws
                         // the translation over the box, never the English bare)
                         sink.emit("translation", serde_json::to_value(&ev).unwrap_or_default());
+                        up.insert(area.clone(), (seq, ev));
                         if took_down {
                             sink.emit("cover", serde_json::json!({ "area": area, "cover": null }));
                         }
@@ -924,6 +951,7 @@ fn present_loop(sink: Arc<dyn Sink>, rx: mpsc::Receiver<PMsg>, live: Arc<Live>) 
                     }
                     live.on_screen.lock().unwrap().remove(&area);
                     live.shown.lock().unwrap().remove(&area);
+                    up.remove(&area);
                     let ev = TranslationEvent { area, en: String::new(), en_segments: Vec::new(), segments: Vec::new(), stats: String::new(), error: None, line_h: 0.0, text_box: None, game_box: None, cached: false, at: 0, slots: Vec::new(), slot_run: 0 };
                     sink.emit("translation", serde_json::to_value(&ev).unwrap_or_default());
                 }
@@ -1036,6 +1064,48 @@ mod cover_tests {
         let evs = sink.0.lock().unwrap();
         let order: Vec<&str> = evs.iter().filter(|(_, p)| p["area"] == "subtitles").map(|(e, _)| e.as_str()).collect();
         assert!(order.len() >= 2 && order.chunks(2).all(|c| c == ["translation", "cover"]), "{order:?}");
+    }
+
+    #[test]
+    fn a_line_up_plain_is_drawn_again_coloured() {
+        // a reviewed instruction up at once without its highlighted word's colour; the translator's colours
+        // come after: the same line drawn again, coloured — not one of another line, nor after it went
+        let live = Arc::new(Live::default());
+        let sink = Arc::new(Record(Mutex::new(Vec::new())));
+        let (tx, rx) = mpsc::channel();
+        {
+            let (sink, live): (Arc<dyn crate::Sink>, _) = (sink.clone(), live.clone());
+            std::thread::spawn(move || present_loop(sink, rx, live));
+        }
+        let coloured = |seq: u64| {
+            let mut ev = line("instructions", "اذهب إلى المركب السكني");
+            ev.segments = vec![("اذهب إلى ".into(), None), ("المركب السكني".into(), Some("#ff7da7".into()))];
+            PMsg::Recolored { seq, ev }
+        };
+        let drawn = |sink: &Record| -> Vec<serde_json::Value> {
+            sink.0.lock().unwrap().iter().filter(|(e, p)| e == "translation" && p["area"] == "instructions").map(|(_, p)| p["segments"].clone()).collect()
+        };
+        let wait = |n: usize| {
+            let until = Instant::now() + Duration::from_secs(2);
+            while drawn(&sink).len() < n && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        tx.send(PMsg::Ready { seq: 5, en_start: Instant::now(), ev: line("instructions", "اذهب إلى المركب السكني"), now: true, keep: false }).unwrap();
+        wait(1);
+        tx.send(coloured(4)).unwrap(); // (another line's: nothing)
+        tx.send(coloured(5)).unwrap();
+        wait(2);
+        std::thread::sleep(Duration::from_millis(100));
+        let d = drawn(&sink);
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert!(d[0][0][1].is_null() && d[1][1][1] == "#ff7da7", "{d:?}");
+        assert_eq!(live.shown.lock().unwrap()["instructions"]["segments"][1][1], "#ff7da7");
+        // gone: a late colouring draws nothing
+        tx.send(PMsg::ClearAll { upto: 5 }).unwrap();
+        tx.send(coloured(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(drawn(&sink).iter().skip(2).all(|s| s.as_array().is_none_or(|a| a.is_empty())));
     }
 }
 
@@ -1677,7 +1747,7 @@ impl Reader {
                             None => {
                                 if !menu_asked.contains(&m.en) && !menu_asked.iter().any(|a| ocr::similar(a, &m.en)) && menu_asked.insert(m.en.clone()) {
                                     seq_counter += 1;
-                                    let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: m.en.clone(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look: Vec::new() });
+                                    let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: m.en.clone(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look: Vec::new(), recolor: false });
                                 }
                             }
                         }
@@ -1753,7 +1823,7 @@ impl Reader {
                     let mut ask = |en: &str| {
                         if menu_asked.insert(en.to_string()) {
                             seq_counter += 1;
-                            let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: en.to_string(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look: Vec::new() });
+                            let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: en.to_string(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look: Vec::new(), recolor: false });
                         }
                     };
                     // (the translation memory, with VI Translator's ready translations, before the translator: a
@@ -1818,7 +1888,7 @@ impl Reader {
                             if !layout.reason_en.is_empty() {
                                 seq_counter += 1;
                                 latest.lock().unwrap().insert(SCREEN_REASON.into(), seq_counter);
-                                let _ = jobs.send(Job { area: SCREEN_REASON.into(), seq: seq_counter, en: layout.reason_en.clone(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look: Vec::new() });
+                                let _ = jobs.send(Job { area: SCREEN_REASON.into(), seq: seq_counter, en: layout.reason_en.clone(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look: Vec::new(), recolor: false });
                             }
                         }
                         // (dev builds: which page, read off what — a page taken for one wrongly is found by this)
@@ -1853,7 +1923,7 @@ impl Reader {
                     let mut ask = |en: &str| {
                         if menu_asked.insert(en.to_string()) {
                             seq_counter += 1;
-                            let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: en.to_string(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look: Vec::new() });
+                            let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: en.to_string(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look: Vec::new(), recolor: false });
                         }
                     };
                     alongside_pages(ctx, &c, pages.as_ref(), frame, ocr, own, &cache, &mut ask);
@@ -2096,7 +2166,7 @@ impl Reader {
                                     let ask = if gave_up { cut_en.clone() } else { p.en.clone() };
                                     if !ask.is_empty() && !menu_asked.contains(&ask) && !menu_asked.iter().any(|a| ocr::similar(a, &ask)) && menu_asked.insert(ask.clone()) {
                                         seq_counter += 1;
-                                        let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: ask, phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: now, text_box: None, game_box: None, parts: Vec::new(), look: Vec::new() });
+                                        let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: ask, phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: now, text_box: None, game_box: None, parts: Vec::new(), look: Vec::new(), recolor: false });
                                     }
                                 }
                                 match ar {
@@ -2177,7 +2247,7 @@ impl Reader {
                             .or_else(|| cache.map.get(&plain).cloned());
                             if ar.is_none() && menu_asked.insert(plain.clone()) {
                                 seq_counter += 1;
-                                let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: plain.clone(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: now, text_box: None, game_box: None, parts: Vec::new(), look: Vec::new() });
+                                let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: plain.clone(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: now, text_box: None, game_box: None, parts: Vec::new(), look: Vec::new(), recolor: false });
                             }
                             // (a translation without its slots: the emojis after it, as they come)
                             let ar = ar.map(|a| {
@@ -2285,7 +2355,7 @@ impl Reader {
                         let got = got.or_else(|| cache.map.get(en).cloned());
                         if got.is_none() && menu_asked.insert(en.to_string()) {
                             seq_counter += 1;
-                            let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: en.to_string(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look: Vec::new() });
+                            let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: seq_counter, en: en.to_string(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look: Vec::new(), recolor: false });
                         }
                         got
                     })?;
@@ -2933,7 +3003,7 @@ impl Reader {
                             _ => (text_box, game_box),
                         };
                         st.line_boxes = Some((text_box, game_box));
-                        send_line(ctx, &c, present, jobs, Job { area: area.id.clone(), seq: seq_counter, en, phrases, icons, line_h, en_start, text_box, game_box, parts, look });
+                        send_line(ctx, &c, present, jobs, Job { area: area.id.clone(), seq: seq_counter, en, phrases, icons, line_h, en_start, text_box, game_box, parts, look, recolor: false });
                     }
                 } else if !st.current.is_empty()
                     && st.last_seen.is_some_and(|s| now - s > Duration::from_millis(clear_ms))
@@ -3013,7 +3083,7 @@ fn phone_button_words(ctx: &Context, f: &FrameData, read_btns: &[((u32, u32, u32
             None => {
                 if menu_asked.insert(title.clone()) {
                     *seq_counter += 1;
-                    let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: *seq_counter, en: title, phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: now, text_box: None, game_box: None, parts: Vec::new(), look: Vec::new() });
+                    let _ = jobs.send(Job { area: MENU_TEXT.into(), seq: *seq_counter, en: title, phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: now, text_box: None, game_box: None, parts: Vec::new(), look: Vec::new(), recolor: false });
                 }
             }
         }
@@ -3042,7 +3112,7 @@ fn phone_page(c: &Config, memory: &Arc<Mutex<memory::Memory>>, model_dir: PathBu
         };
         match whole {
             Some((_, ar, _)) => Ok(ar),
-            None => translate_spoken(&mut Via { tr: Some(tr), wanted: &always, hits: Vec::new() }, c, memory, en, &[], &[], &|_| {}).0.map(|segs| segs.iter().map(|s| s.0.as_str()).collect::<String>()),
+            None => translate_spoken(&mut Via { tr: Some(tr), wanted: &always, hits: Vec::new(), recolor: false }, c, memory, en, &[], &[], &|_| {}).0.map(|segs| segs.iter().map(|s| s.0.as_str()).collect::<String>()),
         }
     };
     // (a card is a place's or a contact's name, as the game writes it — but a map pin's own words are words: "Map Pin
@@ -3467,12 +3537,15 @@ struct Via<'a> {
     wanted: &'a dyn Fn() -> bool,
     /// the memory's keys of the lines found (told to the memory when shown: `Memory::seen`)
     hits: Vec<String>,
+    /// a remembered line with no colours of its own is coloured by the translator, a reviewed one too
+    /// (a line shown already, sent again coloured: `Job::recolor`)
+    recolor: bool,
 }
 
 impl Via<'_> {
     /// The memory alone (on the reading thread).
     fn memory() -> Via<'static> {
-        Via { tr: None, wanted: &always, hits: Vec::new() }
+        Via { tr: None, wanted: &always, hits: Vec::new(), recolor: false }
     }
 }
 
@@ -3645,6 +3718,12 @@ fn line_event(job: &Job, en_segments: Segments, result: anyhow::Result<Segments>
     }
 }
 
+/// A translation has a coloured word (a highlighted word's colour: not a button icon, nor the other
+/// speaker's grey).
+fn has_colors(segs: &Segments) -> bool {
+    segs.iter().any(|(_, c)| c.as_deref().is_some_and(|c| !c.starts_with("icon:") && c != "dim"))
+}
+
 /// The lines found told to the memory (the alternative translations' context, what's expected next);
 /// a line none of whose parts it had: not expected.
 fn tell_seen(memory: &Arc<Mutex<memory::Memory>>, c: &Config, area: &str, hits: &[String]) {
@@ -3684,7 +3763,13 @@ fn send_line(ctx: &Context, c: &Config, present: &mpsc::Sender<PMsg>, jobs: &mps
         }
         tell_seen(&ctx.memory, c, &job.area, &via.hits);
         let ev = line_event(&job, job_en_segments(&job), joined_parts(&job, parts), true, format!("memory hit · ready {ready_ms:.0} ms after the English"));
+        // (the game highlights words the remembered line has no colours for: up now, plain; the translator
+        // finds the highlighted words' Arabic and it's sent again coloured)
+        let plain = ev.error.is_none() && !job.phrases.is_empty() && !has_colors(&ev.segments);
         let _ = present.send(PMsg::Ready { seq: job.seq, en_start: job.en_start, ev, now, keep });
+        if plain {
+            let _ = jobs.send(Job { recolor: true, ..job });
+        }
         return;
     }
     // (a block: what the memory has, now; the rest when the translator has it)
@@ -3736,8 +3821,19 @@ fn translate_loop(ctx: Context, latest: Arc<Mutex<HashMap<String, u64>>>, jobs: 
         let t_translate = Instant::now();
         // (a line replaced on screen while it was translated: its translation isn't kept)
         let wanted = || current(&job);
-        let mut via = Via { tr: Some(&mut tr), wanted: &wanted, hits: Vec::new() };
+        let mut via = Via { tr: Some(&mut tr), wanted: &wanted, hits: Vec::new(), recolor: job.recolor };
         let (parts, hit) = translate_job(&mut via, &c, &memory, &job, &status);
+        if job.recolor {
+            // (shown already, plain: only sent again, coloured, while it's still up)
+            drop(via);
+            if let Ok(segs) = joined_parts(&job, parts) {
+                if has_colors(&segs) && current(&job) {
+                    let ev = line_event(&job, job_en_segments(&job), Ok(segs), true, "memory hit · coloured".into());
+                    let _ = present.send(PMsg::Recolored { seq: job.seq, ev });
+                }
+            }
+            continue;
+        }
         let found = std::mem::take(&mut via.hits);
         drop(via);
         let result = joined_parts(&job, parts);
@@ -3960,10 +4056,12 @@ fn translate_line(
     let result = match remembered {
         Some((segs, src, key)) => {
             via.hits.push(key);
-            // (coloured here when the remembered line has no colours but the game highlights a word: not a
-            // reviewed line — its colours are its own, and the translator asked for its words made it wait)
+            // (coloured here when the remembered line has no colours but the game highlights a word: a
+            // reviewed line only once it's up — the translator asked for its words made it wait — sent
+            // again coloured: see Job::recolor)
+            let recolor = via.recolor;
             let segs = match via.tr.as_deref_mut() {
-                Some(tr) if src != "reviewed" => tr.recolor(c, segs, phrases, status),
+                Some(tr) if src != "reviewed" || recolor => tr.recolor(c, segs, phrases, status),
                 _ => segs,
             };
             Ok(translate::polite(&c.target_lang, segs))
@@ -4897,7 +4995,7 @@ mod dump_hit_tests {
         let ctx = Context { cfg: Arc::new(Mutex::new(c.clone())), live: Arc::new(Live::default()), memory: memory.clone(), sink: Arc::new(crate::NoSink), paths: Paths { data: tmp.clone(), db: tmp.clone(), config: tmp.join("config.json") } };
         let (ptx, prx) = mpsc::channel();
         let (jtx, jrx) = mpsc::channel();
-        let job = |seq: u64, en: &str, look: Vec<String>| Job { area: "subtitles".into(), seq, en: en.into(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look };
+        let job = |seq: u64, en: &str, look: Vec<String>| Job { area: "subtitles".into(), seq, en: en.into(), phrases: Vec::new(), icons: Vec::new(), line_h: 0.0, en_start: Instant::now(), text_box: None, game_box: None, parts: Vec::new(), look, recolor: false };
         send_line(&ctx, &c, &ptx, &jtx, job(1, "Anything good in there?", Vec::new()));
         match prx.try_recv() {
             Ok(PMsg::Ready { ev, .. }) => assert!(ev.cached && text(&ev.segments) == "أي شيء جيد هناك؟"),
