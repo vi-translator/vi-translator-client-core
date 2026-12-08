@@ -1,4 +1,4 @@
-// Made by tools/legacy-tv-page/build.mjs from web/tv.html and web/common.js (sha256 28f9694f71a8ea30f9e6b940777f8813ce98f328db72d4c806e138a8dea92f15): don't edit by hand
+// Made by tools/legacy-tv-page/build.mjs from web/tv.html and web/common.js (sha256 d0eca4fe62497a05d6b23ce2eaca21caf292a91a33444d47f2da4b2936927cd9): don't edit by hand
 var _excluded = ["tail"];
 function _callSpread(a, e, l) { return a.apply(e, l); }
 function _toConsumableArray(r) { var a = _iterableToArray(r); return a === r ? _arrayLikeToArray(r) : a || _unsupportedIterableToArray(r) || _nonIterableSpread(); }
@@ -20,7 +20,8 @@ window.AS = function () {
     ta: '"Nirmala UI"',
     te: '"Nirmala UI"',
     mr: '"Nirmala UI"',
-    th: '"Leelawadee UI"'
+    th: '"Leelawadee UI"',
+    ja: '"Yu Gothic UI", "Meiryo UI", "Hiragino Sans", "Noto Sans CJK JP"'
   };
   var lang = "ar";
   var setLang = function setLang(code) {

@@ -3,7 +3,7 @@ window.AS = (() => {
   // Target language (set by each page from the settings): its direction, and fonts for its script
   // after the chosen font (Hindi, Bengali, Tamil … and Thai need Windows' own fonts for their letters).
   const RTL = new Set(["ar", "ur", "fa"]);
-  const SCRIPT_FONTS = { hi: '"Nirmala UI"', bn: '"Nirmala UI"', ta: '"Nirmala UI"', te: '"Nirmala UI"', mr: '"Nirmala UI"', th: '"Leelawadee UI"' };
+  const SCRIPT_FONTS = { hi: '"Nirmala UI"', bn: '"Nirmala UI"', ta: '"Nirmala UI"', te: '"Nirmala UI"', mr: '"Nirmala UI"', th: '"Leelawadee UI"', ja: '"Yu Gothic UI", "Meiryo UI", "Hiragino Sans", "Noto Sans CJK JP"' };
   let lang = "ar";
   const setLang = (code) => { lang = code || "ar"; };
   const rtl = () => RTL.has(lang);
