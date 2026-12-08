@@ -1,4 +1,4 @@
-// Made by tools/legacy-tv-page/build.mjs from web/tv.html and web/common.js (sha256 1cc66a94873afaaaed09b12ea612e7a4bd584878b19e84a32efb1e0657a51e7e): don't edit by hand
+// Made by tools/legacy-tv-page/build.mjs from web/tv.html and web/common.js (sha256 e491f6b0009ac9244cc8f7b437e86f7dd6d1b5d20bd731e0bb58c03b517ab5e2): don't edit by hand
 var _excluded = ["tail"];
 function _callSpread(a, e, l) { return a.apply(e, l); }
 function _toConsumableArray(r) { var a = _iterableToArray(r); return a === r ? _arrayLikeToArray(r) : a || _unsupportedIterableToArray(r) || _nonIterableSpread(); }
@@ -251,8 +251,8 @@ window.AS = function () {
     }[al.v];
   }
   var MATCH_FACTOR = 1.2;
-  var MATCH_FACTOR_OF = {
-    instructions: 0.96 / 0.92
+  var SIZE_OF = {
+    instructions: 0.8
   };
   var lastText = {};
   function renderBox(box, segments, style, k, fontScale, placement, area, fontPx, o) {
@@ -2736,7 +2736,7 @@ window.AS = function () {
   }
   function matchedPx(area, lineH, frameH, factor) {
     if (!area || area.match_size === false || !lineH) return 0;
-    return lineH * frameH * (factor || MATCH_FACTOR_OF[area.id] || MATCH_FACTOR) * (area.font_scale || 1);
+    return lineH * frameH * (factor || MATCH_FACTOR) * (SIZE_OF[area.id] || 1) * (area.font_scale || 1);
   }
   var COVER_MATCH = 0.92,
     COVER_LINE = 1.18;

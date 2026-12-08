@@ -173,10 +173,11 @@ window.AS = (() => {
   // segments: [[text, color|null], ...]; k: CSS px per style px (style sizes are for a 1080p window).
   // Arabic size relative to the English line height (OCR word height) when matching the game's size.
   const MATCH_FACTOR = 1.2;
-  // GTA VI's instructions: at 1.2 (× their 0.92) Tajawal Bold's letters stood as tall as the English capitals, but with
-  // Arabic's dots and marks above and below the line came out 1.7 times the English's height (34 px against 18 px at
-  // 1080p, "Go to Raul's houseboat"): a size smaller, 0.96 of the English's read height (21 px at 1080p).
-  const MATCH_FACTOR_OF = { instructions: 0.96 / 0.92 };
+  // GTA VI's instructions, 0.8 of the size matched otherwise, over the English as above it: Tajawal Bold's letters stood
+  // as tall as the English capitals, but with Arabic's dots and marks above and below came out bigger than the English
+  // (above it: 34 px of ink against 18 px at 1080p, "Go to Raul's houseboat"; over it, the cover look: 25 px against the
+  // English's 23, "Open the grate").
+  const SIZE_OF = { instructions: 0.8 };
 
   // fontPx: exact font size in CSS px (from the English line height); otherwise style size × fontScale × k.
   // o: { fadeMs: the translation fades in (when it's new), empty: the box alone, without text (the
@@ -2026,7 +2027,7 @@ window.AS = (() => {
   // height, frameH the frame's height in CSS px. Returns 0 when not matching (use the style size).
   function matchedPx(area, lineH, frameH, factor) {
     if (!area || area.match_size === false || !lineH) return 0;
-    return lineH * frameH * (factor || MATCH_FACTOR_OF[area.id] || MATCH_FACTOR) * (area.font_scale || 1);
+    return lineH * frameH * (factor || MATCH_FACTOR) * (SIZE_OF[area.id] || 1) * (area.font_scale || 1);
   }
   // Over the game's text (the cover look): the Arabic as big as the English it hides, line for line. GTA VI's
   // subtitles at 720p: a line read 25 px tall, 27 px from one line to the next; 0.92 × 1.18 ≈ 1.09 of the read
